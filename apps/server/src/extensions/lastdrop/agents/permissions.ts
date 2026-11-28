@@ -62,17 +62,12 @@ export const entryRuntimePolicy = (
 };
 
 /**
- * Whether lastdrop answers an entry's request: only under `auto`, read-only in plan mode; other modes
- * ask the person. Codex's requests are those its `auto_review` left to a person: rules and the
- * read-only list allow, the rest is declined without the judge.
+ * Whether and how lastdrop answers an entry's request: only under `auto`, read-only in plan mode;
+ * other modes ask the person.
  */
 export const lastdropAnswers = (
-  step: AgentStep,
   policy: Pick<ProviderAdapterV2RuntimePolicy, "runtimeMode" | "interactionMode">,
-): { readonly policy: JudgePolicy; readonly judge: boolean } | undefined => {
+): JudgePolicy | undefined => {
   if (policy.runtimeMode !== "auto") return undefined;
-  return {
-    policy: policy.interactionMode === "plan" ? "readOnly" : "checked",
-    judge: step.provider !== "codex",
-  };
+  return policy.interactionMode === "plan" ? "readOnly" : "checked";
 };

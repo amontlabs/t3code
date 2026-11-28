@@ -1,7 +1,8 @@
 /**
  * One session's answers, event by event (review fixes): the action is the tool item's, never the
- * approval's summary; other tools are judged as themselves; rules apply on every request and only
- * judge verdicts are kept; requests are bounded and a closed session answers nothing.
+ * approval's summary; other tools are judged as themselves; rules apply on every request; requests
+ * are bounded and a closed session answers nothing. The default entry is an OpenRouter one, which
+ * lastdrop judges.
  */
 import { assert, describe, it } from "@effect/vitest";
 import {
@@ -33,14 +34,14 @@ const agent = allAgents(
       {
         name: "live",
         description: "Live checks.",
-        provider: "zai",
+        provider: "openrouter",
         model: "m",
         enabled: true,
       },
     ],
   }),
 ).find((each) => each.name === "live")!;
-const agentOn = (provider: "zai" | "codex" | "antigravity") =>
+const agentOn = (provider: "openrouter" | "codex" | "antigravity") =>
   allAgents(
     parseCatalog({
       agents: [{ name: "live", description: "Live checks.", provider, model: "m", enabled: true }],
@@ -52,8 +53,7 @@ const setup = Effect.fn("setup")(function* (options: {
   readonly rules?: () => PermissionRules;
   readonly judge?: (prompt: string, signal: AbortSignal) => Promise<Verdict>;
   readonly interactionMode?: "default" | "plan";
-  readonly provider?: "zai" | "codex" | "antigravity";
-  readonly judgeModel?: () => string;
+  readonly provider?: "openrouter" | "codex" | "antigravity";
   readonly rulesAt?: Array<string | null>;
 }) {
   const answers =
@@ -66,19 +66,24 @@ const setup = Effect.fn("setup")(function* (options: {
     agent: chosen,
     step: chosen.chain[0]!,
     services: {
-      ...(options.judgeModel === undefined ? {} : { judgeModel: options.judgeModel }),
       rules:
         options.rules ??
         ((cwd) => {
           options.rulesAt?.push(cwd);
           return rules;
         }),
-      judge: async (prompt, signal) => {
-        prompts.push(prompt);
-        return options.judge === undefined
-          ? { allow: true, risk: "low", authorization: "high", rationale: "ok" }
-          : options.judge(prompt, signal);
-      },
+      judge: (step) =>
+        step.provider !== "openrouter"
+          ? undefined
+          : {
+              name: "OpenRouter · m",
+              run: async (prompt, signal) => {
+                prompts.push(prompt);
+                return options.judge === undefined
+                  ? { allow: true, risk: "low", authorization: "high", rationale: "ok" }
+                  : options.judge(prompt, signal);
+              },
+            },
       log: (line) => logs.push(line),
     },
     openPolicy: {
@@ -283,7 +288,7 @@ describe("only shell commands go through shell rules and the read-only list (rev
   );
 });
 
-describe("rules on every request, only judge verdicts kept (review item 5)", () => {
+describe("rules on every request (review item 5)", () => {
   it.effect("applies a deny rule added after an allow, and judges again after a failure", () =>
     Effect.gen(function* () {
       let calls = 0;
@@ -405,29 +410,26 @@ describe("bounded requests, closed sessions (review item 6)", () => {
   );
 });
 
-describe("verdicts for the conversation and judge that gave them (review 2, item 4)", () => {
-  it.effect("asks again after a new message, or with another judge model", () =>
+describe("the judge's context", () => {
+  it.effect("reads each new message and asks again for the same command", () =>
     Effect.gen(function* () {
-      let model = "gemini-3.8-flash · low";
-      const t = yield* setup({ judgeModel: () => model });
+      const t = yield* setup({});
       t.session.onMessage(providerThreadId, "Push my branch: run git push.");
       assert.equal((yield* t.ask(t.command("git push"))).decision, "accept");
       t.session.onMessage(providerThreadId, "Don't push anything from now on.");
       yield* t.ask(t.command("git push"));
       assert.equal(t.prompts.length, 2, "the user's new message reaches the judge");
       assert.include(t.prompts[1]!, "Don't push anything");
-      model = "gemini-4-argon";
-      yield* t.ask(t.command("git push"));
-      assert.equal(t.prompts.length, 3, "another judge model judges again");
     }),
   );
 });
 
 describe("Antigravity's own Cwd (review 2, item 5)", () => {
-  it.effect("reads the rules and tells the judge where the command runs", () =>
+  it.effect("reads the rules where the command runs, and never judges", () =>
     Effect.gen(function* () {
       const rulesAt: Array<string | null> = [];
       const t = yield* setup({ provider: "antigravity", rulesAt });
+      t.setRules({ allow: ["make deploy"], deny: [], ask: [] });
       const id = "session-test-cwd-call";
       observeAntigravitySessionEvent("antigravity", {
         _tag: "ToolCallUpdated",
@@ -449,7 +451,7 @@ describe("Antigravity's own Cwd (review 2, item 5)", () => {
         ["/w", "/other/project"],
         "the thread's rules, and the deny and ask rules where it runs",
       );
-      assert.include(result.prompt!.split("<planned_action>")[1]!, `"cwd":"/other/project"`);
+      assert.deepEqual(t.prompts, []);
     }),
   );
 });

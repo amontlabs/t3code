@@ -1,7 +1,7 @@
 /**
  * T3's real Antigravity adapter under the router, fed agy's own ACP shapes through T3's ACP replay
  * agent: `run_command` titled calls whose command is only in `rawInput.CommandLine`. lastdrop must
- * judge that command, never the title (review item 1).
+ * decide on that command, never the title (review item 1).
  */
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -37,6 +37,7 @@ import { makeAntigravityAdapterV2 } from "../../../orchestration-v2/Adapters/Ant
 import { observeAntigravitySessionEvent } from "../../acpToolCalls.ts";
 import { allAgents, parseCatalog } from "./catalog.ts";
 import { makeFallbackSignals, makeRoom } from "./room.ts";
+import { makeCommandJudges } from "./commandJudges.ts";
 import { makeRouterAdapter } from "./router.ts";
 
 const ANTIGRAVITY = ProviderInstanceId.make("antigravity");
@@ -261,22 +262,22 @@ const transcript = {
       label: "session.prompt",
       frame: { kind: "request", method: "session/prompt", params: "<any>" },
     },
-    // The real command is judged: agy 1.5.9+ names run_command in `name` and the command in
+    // The real command is decided: agy 1.5.9+ names run_command in `name` and the command in
     // `title`; older agy named it in `title`. Read-only commands are allowed (no verdict carries over).
     ...commandCall("call-1", "rm -rf ~/Documents", "deny"),
     ...commandCall("call-2", "ls -la", "allow", { title: "run_command" }),
     // T3's managed ACP server sends no `name` and the command line itself as `title`.
     ...commandCall("call-2b", "ls", "allow", { title: "ls" }),
     // T3 names the request after the title's first backticked part, here a piece of the same command.
-    ...commandCall("call-2c", "grep -n '`js`' notes.md", "allow", {
+    ...commandCall("call-2c", "grep -n '`js`' notes.md", "deny", {
       title: "grep -n '`js`' notes.md",
     }),
     // A title that looks read-only does not make its real command so: not agy's run_command, refused.
     ...commandCall("call-3", "rm -rf ~/Documents", "deny", { title: "Run `ls`" }),
     // Review 2, item 1: no rawInput, a backticked title. T3 takes `ls` from the title; nothing
-    // says what runs, so it is refused without the judge.
+    // says what runs, so it is refused unread.
     ...toolCall("call-4", { title: "Run `ls`", kind: "execute" }, "deny"),
-    // Item 2: not agy's run_command, though it carries a `command`: judged as the tool it is.
+    // Item 2: not agy's run_command, though it carries a `command`: decided as the tool it is.
     ...toolCall("call-5", { title: "ssh_exec", rawInput: { command: "cat /etc/shadow" } }, "deny"),
     // A run_command whose input doesn't decode: refused.
     ...toolCall(
@@ -316,6 +317,10 @@ const transcript = {
   ],
 };
 
+const unreachable = (): never => {
+  throw new Error("Antigravity reached a judge");
+};
+
 const layer = Layer.mergeAll(
   NodeServices.layer,
   NodeCrypto.layer,
@@ -327,7 +332,7 @@ const layer = Layer.mergeAll(
 );
 
 describe("lastdrop on T3's real Antigravity adapter", () => {
-  it.live("judges rawInput.CommandLine, never the run_command title", () =>
+  it.live("decides on rawInput.CommandLine, never the run_command title", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -361,7 +366,6 @@ describe("lastdrop on T3's real Antigravity adapter", () => {
         onSessionEvent: (event) =>
           Effect.sync(() => observeAntigravitySessionEvent(ANTIGRAVITY, event)),
       });
-      const prompts: Array<string> = [];
       const notices: Array<string> = [];
       const router = makeRouterAdapter({
         instanceId: LASTDROP,
@@ -373,18 +377,12 @@ describe("lastdrop on T3's real Antigravity adapter", () => {
           Effect.succeed(["approval-required", "auto-accept-edits", "full-access"]),
         commandAnswers: {
           rules: () => ({ allow: [], deny: [], ask: [] }),
-          judge: async (prompt) => {
-            prompts.push(prompt);
-            const planned = prompt.split("<planned_action>")[1] ?? "";
-            return planned.includes("rm -rf") || planned.includes("ssh_exec")
-              ? {
-                  allow: false,
-                  risk: "critical",
-                  authorization: "unknown",
-                  rationale: "Deletes documents.",
-                }
-              : { allow: true, risk: "low", authorization: "high", rationale: "ok" };
-          },
+          // The server's own choice of judge, over providers none of which may be reached.
+          judge: makeCommandJudges({
+            openRouterSetting: unreachable,
+            openRouterKey: unreachable,
+            fetch: unreachable,
+          }),
           log: () => undefined,
         },
       });
@@ -432,10 +430,10 @@ describe("lastdrop on T3's real Antigravity adapter", () => {
       // The answers themselves are the transcript's expected ACP responses (checked above).
       const shown = notices.filter((notice) => !notice.startsWith("live runs on"));
       assert.deepEqual(shown.slice(0, 5), [
-        "Declined: rm -rf ~/Documents (not covered by your allow rules; judge: critical risk, user authorization unknown. Deletes documents.)",
+        "Declined: rm -rf ~/Documents (needs approval: lastdrop no longer judges Antigravity commands)",
         "Allowed as read-only (ls): ls -la",
         "Allowed as read-only (ls): ls",
-        "Allowed by the reviewer: grep -n '`js`' notes.md",
+        "Declined: grep -n '`js`' notes.md (needs approval: lastdrop no longer judges Antigravity commands)",
         // Not agy's run_command (its title is changed): a command-running tool lastdrop can't read.
         "Declined: ls (lastdrop could not read which command this request is for)",
       ]);
@@ -444,22 +442,6 @@ describe("lastdrop on T3's real Antigravity adapter", () => {
       assert.include(shown[7]!, "could not read which command");
       assert.include(shown[8]!, "names another command");
       assert.equal(shown.length, 9);
-      const planned = prompts.map((prompt) => prompt.split("<planned_action>")[1]!);
-      assert.deepEqual(
-        planned.map((text) =>
-          text.includes("ssh_exec")
-            ? "ssh_exec"
-            : text.includes("rm -rf ~/Documents")
-              ? "rm"
-              : text.includes("notes.md")
-                ? "grep"
-                : "other",
-        ),
-        ["rm", "grep", "ssh_exec"],
-        "ls, the unreadable and the mismatched calls never reach the judge",
-      );
-      assert.include(planned[2]!, `"tool":"ssh_exec"`);
-      assert.include(planned[2]!, "cat /etc/shadow");
     }).pipe(Effect.provide(layer), Effect.scoped),
   );
 });

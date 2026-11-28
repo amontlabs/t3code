@@ -11,7 +11,7 @@ Status: built on `lastdrop-step6`, 2026-11-14. No new seam: everything is in for
 - **Environment**, as the standalone's `EndpointProfile`:
   - `ANTHROPIC_BASE_URL`, with `ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_API_KEY` empty.
   - Every model role (`ANTHROPIC_MODEL`, `ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU}_MODEL`, `CLAUDE_CODE_SUBAGENT_MODEL`) set to the catalog's first model on that provider (Z.ai with no agent: `glm-5.3`; OpenRouter with no agent: roles left alone).
-  - `CLAUDE_CODE_AUTO_MODE_SERVER=0`, and `CLAUDE_CODE_AUTO_MODE_MODEL` set to the catalog's `judges.<provider>.model`, else `glm-5.3` on Z.ai or the agent's model on OpenRouter.
+  - `CLAUDE_CODE_AUTO_MODE_SERVER=0`, and `CLAUDE_CODE_AUTO_MODE_MODEL` set to the catalog's `judges.<provider>.model`, else `glm-5.3` on Z.ai or the agent's model on OpenRouter. lastdrop's own command judge, OpenRouter's only, picks its model the same way (step 7).
   - `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, `API_TIMEOUT_MS`.
   - Inherited routing variables (`ANTHROPIC_CUSTOM_HEADERS`, `CLAUDE_CODE_USE_BEDROCK`, …) set empty. An instance can only set variables, not unset them.
   - The same env goes inline in the launch arguments as `--settings '<json>'`, so a project's settings can't switch the endpoint. Inline means no path, so there is none to split on a space or to go missing. The opt-in real-CLI test proves it: a project's `.claude/settings.json` redirects a run without it and not with it, in a home whose path has a space, with the key coming from the helper.

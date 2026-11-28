@@ -5,6 +5,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  catalogEndpointJudges,
   checkInferenceKey,
   ENDPOINT_MARKER,
   isLastdropEndpointEnvironment,
@@ -401,5 +402,24 @@ describe("endpoint room", () => {
         now,
       ),
     ).toBeUndefined();
+  });
+});
+
+describe("the catalog's endpoint judges", () => {
+  it("reads each endpoint's chosen model and skips what doesn't read", () => {
+    expect(
+      catalogEndpointJudges({
+        judges: {
+          zai: { model: "glm-5.4" },
+          openrouter: { model: "" },
+          antigravity: { model: "g" },
+        },
+      }),
+    ).toEqual({ zai: "glm-5.4" });
+    for (const catalog of [undefined, null, {}, { judges: null }, { judges: { zai: "x" } }])
+      expect(catalogEndpointJudges(catalog)).toEqual({});
+    expect(endpointJudge("zai", "glm-5.3-flash")).toBe("glm-5.3");
+    expect(endpointJudge("zai", "glm-5.3-flash", "glm-5.4")).toBe("glm-5.4");
+    expect(endpointJudge("openrouter", "acme/model")).toBe("acme/model");
   });
 });

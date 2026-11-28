@@ -64,6 +64,27 @@ const DEFAULT_JUDGES: Readonly<Record<EndpointProvider, string | undefined>> = {
   openrouter: undefined,
 };
 
+/** The judge model the user chose per endpoint, from the catalog's `judges` (`{"zai": {"model"}}`). */
+export function catalogEndpointJudges(
+  catalog: unknown,
+): Readonly<Partial<Record<EndpointProvider, string>>> {
+  const chosen: Partial<Record<EndpointProvider, string>> = {};
+  const judges =
+    typeof catalog === "object" && catalog !== null
+      ? (catalog as Record<string, unknown>).judges
+      : undefined;
+  if (typeof judges !== "object" || judges === null) return chosen;
+  for (const provider of ENDPOINT_PROVIDERS) {
+    const entry = (judges as Record<string, unknown>)[provider];
+    const model =
+      typeof entry === "object" && entry !== null
+        ? (entry as Record<string, unknown>).model
+        : undefined;
+    if (typeof model === "string" && model.length > 0) chosen[provider] = model;
+  }
+  return chosen;
+}
+
 /** The model that judges actions for auto mode: the user's choice, else the provider's default. */
 export const endpointJudge = (
   provider: EndpointProvider,

@@ -333,46 +333,48 @@ Ported from headroom `main` at `d0730f5`: `PermissionRules.swift`, `ReadOnlyComm
 (Apache 2.0) are in `src/judge/codex-guardian/` (as `.md.txt`, byte for byte) with their LICENSE and NOTICE, and embedded as
 strings in `src/judge/guardianPolicy.ts` (a test checks they still equal the files).
 
-| Swift                                                                                                                     | TS                                                           |
-| ------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------ |
-| `PermissionRules` (`add`, `bashSpecifier`, `check`, `matches`, `split`, `unwrap`, `redirects`, `needsExactRule`)          | `src/judge/permissionRules.ts`                               |
-| `PermissionRules.load`, `mainCheckout`, `gitRoot`                                                                         | lastdrop-node `judge.ts` `loadPermissionRules`               |
-| `ReadOnlyCommands` (all of it), `ReadOnlyFlagTables`                                                                      | `src/judge/readOnlyCommands.ts`, `readOnlyFlagTables.ts`     |
-| `CommandJudge` `Verdict`, `Context.record`, `policy`, `prompt`, `parse`, `unavailable`, `problem`, `clip`, `defaultJudge` | `src/judge/commandJudge.ts`                                  |
-| `CommandJudge.judge` (runs `agy`), `AntigravityBackend.executable`                                                        | lastdrop-node `judge.ts` `runCommandJudge`, `findAgy`        |
-| `AntigravityBackend.modelUnavailable`                                                                                     | `agyModelUnavailable` (Claude's `modelUnavailable` is taken) |
-| `AgentCatalog.judges[.antigravity]` decoding                                                                              | `catalogJudge`, lastdrop-node `readCatalogJudge`             |
-| `AntigravityBackend.decide`, `Decision`                                                                                   | `src/judge/decide.ts` `decideAction`                         |
+The prompt, verdict and policy are ported; running `agy` is not, since Google doesn't support wrapping
+its headless mode in third-party agents under consumer plans. The fork runs the judge only on
+OpenRouter, which has no auto check of its own, over its API (`docs/lastdrop/step7.md`). Everywhere
+else `decideAction` gets no judge and refuses what the rules and the read-only list don't settle.
 
-| Swift test                                                              | TS test                                                                                                                                                                           |
-| ----------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `PermissionRulesTests.testOnlyBashRulesAreKeptAndParameterRulesSkipped` | `permissionRules.test.ts` "keeps only Bash rules and skips parameter rules"                                                                                                       |
-| `testWildcardsMatchLikeClaudeCode`                                      | "matches wildcards like Claude Code"                                                                                                                                              |
-| `testEveryPartOfACompoundCommandMustBeAllowed`                          | "needs every part of a compound command allowed"                                                                                                                                  |
-| `testAllowNeverCoversSubstitutionsRedirectsOrControlFlow`               | "never allows substitutions, redirects or control flow"                                                                                                                           |
-| `testDenyAndAskMatchAnyPartIncludingNestedOnes`                         | "matches deny and ask on any part, nested ones included"                                                                                                                          |
-| `testWrappersAreStrippedAndExecWrappersNeedAnExactRule`                 | "strips wrappers, and exec wrappers need an exact rule"                                                                                                                           |
-| `testLoadsUserAndProjectSettings`                                       | lastdrop-node `judge.test.ts` "loads user and project settings" (+ managed settings)                                                                                              |
-| `ReadOnlyCommandsTests.testPlainAndSpecialCommandsRead`                 | `readOnlyCommands.test.ts` "allows plain and special commands that read"                                                                                                          |
-| `testFlagTablesAllowListedFlagsOnly`                                    | "allows only the flags in the tables"                                                                                                                                             |
-| `testGitReadsOnly`                                                      | "allows git only where it reads"                                                                                                                                                  |
-| `testGhAndDockerReadsOnly`                                              | "allows gh and docker only where they read"                                                                                                                                       |
-| `testDangerousShapesAreNeverReadOnly`                                   | "never takes dangerous shapes for read-only"                                                                                                                                      |
-| `testCompoundCommandsNeedEveryPartReadOnly`                             | "needs every part of a compound command read-only"                                                                                                                                |
-| `ReadOnlyTablesTests.testEveryFlagClaudeCodeAllowsIsReadOnly`           | "takes every flag Claude Code allows as read-only" (same 3 refused lines)                                                                                                         |
-| `testNoFlagOutsideClaudeCodesTablesIsReadOnly`                          | "takes no flag outside Claude Code's tables as read-only" (none accepted)                                                                                                         |
-| `CommandJudgeTests.testThePolicyFilesShipWithTheirLicence`              | `commandJudge.test.ts` "ships the policy files with their licence" (+ embedded copies equal the files)                                                                            |
-| `testThePromptHoldsTheTaskAndCallInputsOnly`                            | "holds the task and call inputs only in the prompt"                                                                                                                               |
-| `testContextKeepsTheLatestCalls`                                        | "keeps the latest calls"                                                                                                                                                          |
-| `testOnlyAClearAllowAllows`                                             | "allows only on a clear allow"                                                                                                                                                    |
-| `testAJudgeThatFailsOrHangsDenies`                                      | lastdrop-node "denies when the judge fails or hangs" (+ a real hang killed, `agy` missing)                                                                                        |
-| `CommandJudgeSettingTests.testTheJudgeRunsTheConfiguredModelAndEffort`  | `commandJudge.test.ts` "runs the configured model and effort" (arguments) and lastdrop-node "runs the configured model and effort, and names a model agy won't run" (the process) |
-| `testTheJudgeIsCheckedAgainstTheSessionsModels`                         | "checks the judge against the session's models"                                                                                                                                   |
+| Swift                                                                                                                                                                                | TS                                                            |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------- |
+| `PermissionRules` (`add`, `bashSpecifier`, `check`, `matches`, `split`, `unwrap`, `redirects`, `needsExactRule`)                                                                     | `src/judge/permissionRules.ts`                                |
+| `PermissionRules.load`, `mainCheckout`, `gitRoot`                                                                                                                                    | lastdrop-node `permissionSettings.ts` `loadPermissionRules`   |
+| `ReadOnlyCommands` (all of it), `ReadOnlyFlagTables`                                                                                                                                 | `src/judge/readOnlyCommands.ts`, `readOnlyFlagTables.ts`      |
+| `CommandJudge` `Verdict`, `Context.record`, `policy`, `prompt`, `parse`, `clip`                                                                                                      | `src/judge/commandJudge.ts`                                   |
+| `CommandJudge.judge` (runs `agy`), `AntigravityBackend.executable`, `modelUnavailable`, `CommandJudge` `unavailable`, `problem`, `defaultJudge`, `AgentCatalog.judges[.antigravity]` | not ported; lastdrop-node `commandJudges.ts` calls OpenRouter |
+| `AntigravityBackend.decide`, `Decision`                                                                                                                                              | `src/judge/decide.ts` `decideAction`                          |
 
-Totals for step 7: all 22 Swift cases are ported (7 + 8 + 7), as 22 TS cases, plus 4 added
-(`catalogJudge`, `findAgy`/`readCatalogJudge`, and `decideAction`'s rules, plan mode and failures in 3
-cases). The router side (`apps/server/src/extensions/lastdrop/agents/commandAnswers.test.ts`) is new:
-see `docs/lastdrop/step7.md`.
+| Swift test                                                              | TS test                                                                                                |
+| ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `PermissionRulesTests.testOnlyBashRulesAreKeptAndParameterRulesSkipped` | `permissionRules.test.ts` "keeps only Bash rules and skips parameter rules"                            |
+| `testWildcardsMatchLikeClaudeCode`                                      | "matches wildcards like Claude Code"                                                                   |
+| `testEveryPartOfACompoundCommandMustBeAllowed`                          | "needs every part of a compound command allowed"                                                       |
+| `testAllowNeverCoversSubstitutionsRedirectsOrControlFlow`               | "never allows substitutions, redirects or control flow"                                                |
+| `testDenyAndAskMatchAnyPartIncludingNestedOnes`                         | "matches deny and ask on any part, nested ones included"                                               |
+| `testWrappersAreStrippedAndExecWrappersNeedAnExactRule`                 | "strips wrappers, and exec wrappers need an exact rule"                                                |
+| `testLoadsUserAndProjectSettings`                                       | lastdrop-node `permissionSettings.test.ts` "loads user and project settings" (+ managed settings)      |
+| `ReadOnlyCommandsTests.testPlainAndSpecialCommandsRead`                 | `readOnlyCommands.test.ts` "allows plain and special commands that read"                               |
+| `testFlagTablesAllowListedFlagsOnly`                                    | "allows only the flags in the tables"                                                                  |
+| `testGitReadsOnly`                                                      | "allows git only where it reads"                                                                       |
+| `testGhAndDockerReadsOnly`                                              | "allows gh and docker only where they read"                                                            |
+| `testDangerousShapesAreNeverReadOnly`                                   | "never takes dangerous shapes for read-only"                                                           |
+| `testCompoundCommandsNeedEveryPartReadOnly`                             | "needs every part of a compound command read-only"                                                     |
+| `ReadOnlyTablesTests.testEveryFlagClaudeCodeAllowsIsReadOnly`           | "takes every flag Claude Code allows as read-only" (same 3 refused lines)                              |
+| `testNoFlagOutsideClaudeCodesTablesIsReadOnly`                          | "takes no flag outside Claude Code's tables as read-only" (none accepted)                              |
+| `CommandJudgeTests.testThePolicyFilesShipWithTheirLicence`              | `commandJudge.test.ts` "ships the policy files with their licence" (+ embedded copies equal the files) |
+| `testThePromptHoldsTheTaskAndCallInputsOnly`                            | "holds the task and call inputs only in the prompt"                                                    |
+| `testContextKeepsTheLatestCalls`                                        | "keeps the latest calls"                                                                               |
+| `testOnlyAClearAllowAllows`                                             | "allows only on a clear allow"                                                                         |
+| `testAJudgeThatFailsOrHangsDenies`, `CommandJudgeSettingTests` (2)      | not ported (they run or configure `agy`)                                                               |
+
+Totals for step 7: 19 of the 22 Swift cases are ported (7 + 8 + 4), as 19 TS cases, plus 4 added
+(`decideAction`'s rules, plan mode, failures and no judge). The fork's own model call is tested in
+lastdrop-node's `commandJudges.test.ts`. The router side
+(`apps/server/src/extensions/lastdrop/agents/commandAnswers.test.ts`) is new: see
+`docs/lastdrop/step7.md`.
 
 Behaviour that differs:
 
@@ -384,8 +386,6 @@ Behaviour that differs:
   also see it split at `"\r\n"` as bash does.
 - The judge's policy line names "the user or the main agent" as the task's author (T3 threads are
   started by a person), and its read-only line says "a plan run" instead of "an Explore or Plan agent".
-- `judgeUnavailable` points at `lastdrop --agents judge antigravity <model> [effort]` (the fork has no
-  Settings → Accounts row for it).
 - Not ported: the agent's up-front note (`commandNote`, sent through ACP `_meta`) and continuing a turn
   `agy` ended at a refusal (`continuePrompt`, `maxContinues`): T3's ACP adapter owns the session, and the
   person sees the refusal in the thread. Where the provider takes feedback (Claude instances), the

@@ -1,6 +1,6 @@
 /**
- * One approval request, decided as the standalone app decides an Antigravity agent's
- * (`AntigravityBackend.decide`): the user's rules, Claude Code's read-only list, then the judge.
+ * One approval request, decided in the standalone app's order (`AntigravityBackend.decide`): the
+ * user's rules, Claude Code's read-only list, then the judge. Without a judge, what is left is refused.
  */
 import {
   clip,
@@ -43,15 +43,29 @@ export const actionLabel = (text: string): string => {
   return Array.from(line).length > 120 ? `${Array.from(line).slice(0, 119).join("")}…` : line;
 };
 
-export const decideAction = async (input: {
-  readonly action: JudgeAction;
-  readonly policy: JudgePolicy;
-  readonly rules: PermissionRules;
-  readonly context: JudgeContext;
-  /** Runs the judge on a prompt; it must never throw (a failure is a verdict with `failure`). */
-  readonly judge: (prompt: string) => Promise<Verdict>;
-  readonly policyText?: (readOnly: boolean) => string;
-}): Promise<Decision> => {
+/** What judges the requests the rules and the read-only list don't settle. */
+type Judging =
+  | {
+      readonly context: JudgeContext;
+      /** The judge's provider and model, as the step and the declined line name it. */
+      readonly judgeName: string;
+      /** Runs the judge on a prompt; it must never throw (a failure is a verdict with `failure`). */
+      readonly judge: (prompt: string) => Promise<Verdict>;
+      readonly policyText?: (readOnly: boolean) => string;
+    }
+  | {
+      readonly judge?: undefined;
+      /** The refusal without a judge: the declined line's reason, and the live step's. */
+      readonly unjudged: { readonly reason: string; readonly step: string };
+    };
+
+export const decideAction = async (
+  input: {
+    readonly action: JudgeAction;
+    readonly policy: JudgePolicy;
+    readonly rules: PermissionRules;
+  } & Judging,
+): Promise<Decision> => {
   const { action, policy } = input;
   if (policy === "bypass")
     return { allow: true, step: `Allowed (bypass permissions): ${action.label}` };
@@ -85,6 +99,12 @@ export const decideAction = async (input: {
       step: `Declined (read-only agent): ${action.label}`,
     };
   }
+  if (input.judge === undefined)
+    return {
+      allow: false,
+      declined: `${action.label} (${input.unjudged.reason})`,
+      step: `Declined (${input.unjudged.step}): ${action.label}`,
+    };
   const why =
     action.command === undefined
       ? ""
@@ -108,10 +128,11 @@ export const decideAction = async (input: {
       failure: clip(error instanceof Error ? error.message : String(error), 200),
     };
   }
-  if (verdict.allow) return { allow: true, step: `Allowed by the reviewer: ${action.label}` };
+  const reviewer = `the reviewer (${input.judgeName})`;
+  if (verdict.allow) return { allow: true, step: `Allowed by ${reviewer}: ${action.label}` };
   return {
     allow: false,
-    declined: `${action.label} (${why}${verdictSummary(verdict)})`,
-    step: `Declined by the reviewer: ${action.label}`,
+    declined: `${action.label} (${why}${verdictSummary(verdict, input.judgeName)})`,
+    step: `Declined by ${reviewer}: ${action.label}`,
   };
 };

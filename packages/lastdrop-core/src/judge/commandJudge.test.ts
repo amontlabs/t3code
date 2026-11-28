@@ -1,18 +1,14 @@
 // @effect-diagnostics nodeBuiltinImport:off - Reads the shipped policy files to compare them.
-// Ported from headroom Tests/LastDropTests/CommandJudgeTests.swift (the pure cases; running `agy` is in
-// lastdrop-node's judge.test.ts) and AntigravityBackend.decide's rules (see PORTING.md).
+// Ported from headroom Tests/LastDropTests/CommandJudgeTests.swift (the pure cases) and
+// AntigravityBackend.decide's rules (see PORTING.md).
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 import { describe, expect, it } from "vite-plus/test";
 
 import {
-  catalogJudge,
-  DEFAULT_JUDGE,
   EMPTY_CONTEXT,
-  judgeArguments,
   judgePrompt,
-  judgeProblem,
   parseVerdict,
   policyText,
   recordCall,
@@ -111,49 +107,6 @@ describe("CommandJudge", () => {
   });
 });
 
-describe("CommandJudge setting", () => {
-  it("runs the configured model and effort", () => {
-    expect(judgeArguments("P", { model: "gemini-4-argon", effort: "high" }).slice(4, 8)).toEqual([
-      "--model",
-      "gemini-4-argon",
-      "--effort",
-      "high",
-    ]);
-    expect(
-      judgeArguments("P", { model: "gemini-4-argon" }).slice(4, 7),
-      "no effort, no --effort",
-    ).toEqual(["--model", "gemini-4-argon", "--disable-slash-commands"]);
-  });
-
-  it("checks the judge against the session's models", () => {
-    const offered = [{ id: "gemini-3.8-flash", efforts: ["low", "high"] }];
-    expect(judgeProblem({ model: "gemini-3.8-flash", effort: "low" }, offered)).toBeUndefined();
-    expect(judgeProblem({ model: "gemini-3.8-flash" }, offered)).toBeUndefined();
-    expect(judgeProblem({ model: "gemini-3.8-flash", effort: "max" }, offered)).toBeDefined();
-    expect(judgeProblem({ model: "gone" }, offered)).toBeDefined();
-    expect(judgeProblem({ model: "gone" }, []), "an empty list can't say no").toBeUndefined();
-    expect(DEFAULT_JUDGE).toEqual({ model: "gemini-3.8-flash", effort: "low" });
-  });
-
-  it("reads the judge from the standalone catalog (added)", () => {
-    expect(catalogJudge({ agents: [] })).toEqual(DEFAULT_JUDGE);
-    expect(
-      catalogJudge({ judges: { antigravity: { model: "gemini-4-argon", effort: "high" } } }),
-    ).toEqual({
-      model: "gemini-4-argon",
-      effort: "high",
-    });
-    expect(catalogJudge({ judges: { antigravity: { model: "gemini-4-argon" } } })).toEqual({
-      model: "gemini-4-argon",
-    });
-    expect(catalogJudge({ judges: { zai: { model: "glm-5.4" } } })).toEqual(DEFAULT_JUDGE);
-    expect(
-      catalogJudge({ judges: { antigravity: { effort: "low" } } }),
-      "an entry that doesn't read",
-    ).toEqual(DEFAULT_JUDGE);
-  });
-});
-
 describe("decide (AntigravityBackend.decide, added)", () => {
   const command = (text: string): JudgeAction => ({
     tool: "run_command",
@@ -168,13 +121,14 @@ describe("decide (AntigravityBackend.decide, added)", () => {
     ask: ["Bash(git push *)"],
   });
   const prompts: Array<string> = [];
+  const judgeName = "OpenRouter · acme/judge";
   const judge = (allow: boolean) => async (prompt: string) => {
     prompts.push(prompt);
     return { allow, risk: "high", authorization: "low", rationale: "Because." };
   };
 
   it("applies rules, the read-only list, then the judge", async () => {
-    const base = { rules, context: EMPTY_CONTEXT, policyText: () => "POLICY" };
+    const base = { rules, judgeName, context: EMPTY_CONTEXT, policyText: () => "POLICY" };
     expect(
       await decideAction({
         ...base,
@@ -230,8 +184,8 @@ describe("decide (AntigravityBackend.decide, added)", () => {
     ).toEqual({
       allow: false,
       declined:
-        "swift test (not covered by your allow rules; judge: high risk, user authorization low. Because.)",
-      step: "Declined by the reviewer: swift test",
+        "swift test (not covered by your allow rules; judge OpenRouter · acme/judge: high risk, user authorization low. Because.)",
+      step: "Declined by the reviewer (OpenRouter · acme/judge): swift test",
     });
     expect(prompts[0]).toContain(
       `{"arguments":{"CommandLine":"swift test","Cwd":"/w"},"tool":"run_command"}`,
@@ -241,6 +195,7 @@ describe("decide (AntigravityBackend.decide, added)", () => {
   it("keeps plan read-only and bypass open", async () => {
     const base = {
       rules,
+      judgeName,
       context: EMPTY_CONTEXT,
       policyText: (readOnly: boolean) => (readOnly ? "RO" : "RW"),
     };
@@ -253,7 +208,7 @@ describe("decide (AntigravityBackend.decide, added)", () => {
       judge: judge(false),
     });
     expect(planned.declined).toBe(
-      "npm test (read-only agent; judge: high risk, user authorization low. Because.)",
+      "npm test (read-only agent; judge OpenRouter · acme/judge: high risk, user authorization low. Because.)",
     );
     expect(prompts[0]?.startsWith("RO")).toBe(true);
     const edit: JudgeAction = { tool: "edit", kind: "edit", label: "edit: a.ts", input: {} };
@@ -276,17 +231,32 @@ describe("decide (AntigravityBackend.decide, added)", () => {
     ).toBe(true);
   });
 
+  it("refuses what nothing settles when there is no judge", async () => {
+    const base = {
+      rules,
+      policy: "checked" as const,
+      unjudged: { reason: "needs approval", step: "needs approval" },
+    };
+    expect(await decideAction({ ...base, action: command("swift test") })).toEqual({
+      allow: false,
+      declined: "swift test (needs approval)",
+      step: "Declined (needs approval): swift test",
+    });
+    expect((await decideAction({ ...base, action: command("npm test --ci") })).allow).toBe(true);
+    expect((await decideAction({ ...base, action: command("git status") })).allow).toBe(true);
+  });
+
   it("refuses when the judge fails, and never allows by default", async () => {
-    const base = { rules: EMPTY_RULES, context: EMPTY_CONTEXT, policyText: () => "P" };
+    const base = { rules: EMPTY_RULES, judgeName, context: EMPTY_CONTEXT, policyText: () => "P" };
     const failed = await decideAction({
       ...base,
       action: command("make deploy"),
       policy: "checked",
-      judge: async () => ({ allow: false, failure: "could not start agy" }),
+      judge: async () => ({ allow: false, failure: "timed out" }),
     });
     expect(failed.allow).toBe(false);
     expect(failed.declined).toBe(
-      "make deploy (not covered by your allow rules; judge failed: could not start agy)",
+      "make deploy (not covered by your allow rules; judge OpenRouter · acme/judge failed: timed out)",
     );
     const threw = await decideAction({
       ...base,
@@ -297,7 +267,7 @@ describe("decide (AntigravityBackend.decide, added)", () => {
       },
     });
     expect(threw.allow).toBe(false);
-    expect(threw.declined).toContain("judge failed: boom");
+    expect(threw.declined).toContain("judge OpenRouter · acme/judge failed: boom");
   });
 });
 

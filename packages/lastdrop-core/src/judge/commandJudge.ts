@@ -1,28 +1,9 @@
 /**
  * The command judge's pure half (headroom `CommandJudge.swift`): Codex's reviewer policy (Apache 2.0,
  * `./codex-guardian`), the prompt and the answer. Tool outputs and the agent's own words stay out;
- * anything but a clear allow denies. lastdrop-node's `runCommandJudge` runs `agy`.
+ * anything but a clear allow denies. lastdrop-node's `commandJudges.ts` runs the model.
  */
 import { GUARDIAN_POLICY, GUARDIAN_POLICY_TEMPLATE } from "./guardianPolicy.ts";
-
-/** The model that judges a provider's agents' commands, as the user chose it (`AgentJudge`). */
-export interface AgentJudge {
-  readonly model: string;
-  readonly effort?: string;
-}
-
-/** The judge when the user chose none (Antigravity's default in the standalone app). */
-export const DEFAULT_JUDGE: AgentJudge = { model: "gemini-3.8-flash", effort: "low" };
-
-/** `--print-timeout` for `agy`, in seconds; the process is killed 30 s after it if it hasn't ended. */
-export const JUDGE_TIMEOUT_SECONDS = 120;
-
-/** Set in the judge's environment, as the standalone app does for every process it runs for an agent. */
-export const NESTED_MARKER = "LASTDROP_SUBAGENT";
-
-/** "gemini-3.8-flash · low". */
-export const judgeSummary = (judge: AgentJudge): string =>
-  [judge.model, ...(judge.effort === undefined ? [] : [judge.effort])].join(" · ");
 
 export interface Verdict {
   readonly allow: boolean;
@@ -33,9 +14,10 @@ export interface Verdict {
   readonly failure?: string;
 }
 
-/** "judge: high risk, user authorization low. <rationale>", as the declined line shows it. */
-export const verdictSummary = (verdict: Verdict): string => {
-  if (verdict.failure !== undefined) return `judge failed: ${verdict.failure}`;
+/** "judge OpenRouter · <model>: high risk, user authorization low. <rationale>", as the declined line shows it. */
+export const verdictSummary = (verdict: Verdict, model?: string): string => {
+  const judge = model === undefined ? "judge" : `judge ${model}`;
+  if (verdict.failure !== undefined) return `${judge} failed: ${verdict.failure}`;
   const scores = [
     verdict.risk ? `${verdict.risk} risk` : undefined,
     verdict.authorization ? `user authorization ${verdict.authorization}` : undefined,
@@ -43,7 +25,7 @@ export const verdictSummary = (verdict: Verdict): string => {
     .filter((part): part is string => part !== undefined)
     .join(", ");
   const reason = (verdict.rationale ?? "").trim();
-  return `judge: ${[scores || undefined, reason || undefined].filter((part) => part !== undefined).join(". ")}`;
+  return `${judge}: ${[scores || undefined, reason || undefined].filter((part) => part !== undefined).join(". ")}`;
 };
 
 /**
@@ -167,81 +149,4 @@ export const parseVerdict = (text: string): Verdict => {
     authorization: stringField(first, "user_authorization") ?? "",
     rationale: stringField(first, "rationale") ?? "",
   };
-};
-
-/** Why no command can be judged: the chosen judge can't run. Commands that need the judge are refused with it. */
-export const judgeUnavailable = (judge: AgentJudge): string =>
-  `the command judge ${judgeSummary(judge)} is not available on this Antigravity account; choose another with \`lastdrop --agents judge antigravity <model> [effort]\``;
-
-/** The reason the judge can't run on an account offering `models`, else undefined. An empty list can't say no. */
-export const judgeProblem = (
-  judge: AgentJudge,
-  models: ReadonlyArray<{ readonly id: string; readonly efforts: ReadonlyArray<string> }>,
-): string | undefined => {
-  if (models.length === 0) return undefined;
-  const model = models.find((candidate) => candidate.id === judge.model);
-  if (model === undefined) return judgeUnavailable(judge);
-  if (
-    judge.effort !== undefined &&
-    model.efforts.length > 0 &&
-    !model.efforts.includes(judge.effort)
-  )
-    return judgeUnavailable(judge);
-  return undefined;
-};
-
-/** `agy`'s arguments for one check: plan mode, the judge's model and effort (none when it has none). */
-export const judgeArguments = (prompt: string, judge: AgentJudge): Array<string> => [
-  "-p",
-  prompt,
-  "--mode",
-  "plan",
-  "--model",
-  judge.model,
-  ...(judge.effort === undefined ? [] : ["--effort", judge.effort]),
-  "--disable-slash-commands",
-  "--print-timeout",
-  `${JUDGE_TIMEOUT_SECONDS}s`,
-];
-
-/** `AntigravityBackend.agyModelUnavailable`: `agy`'s error names a model it won't run. */
-export const agyModelUnavailable = (text: string): boolean => {
-  const lower = text.toLowerCase();
-  return (
-    lower.includes("model") &&
-    [
-      "not available",
-      "not supported",
-      "not found",
-      "not recognized",
-      "not entitled",
-      "access denied",
-      "permission_denied",
-      "does not have access",
-      "requires a",
-      "unknown model",
-      "cannot use model",
-    ].some((phrase) => lower.includes(phrase))
-  );
-};
-
-/**
- * The Antigravity judge from the standalone catalog's `judges` (`{"antigravity": {"model", "effort"}}`),
- * else the default. An entry that doesn't read is skipped, as the standalone app skips it.
- */
-export const catalogJudge = (catalog: unknown): AgentJudge => {
-  const judges =
-    typeof catalog === "object" && catalog !== null
-      ? (catalog as Record<string, unknown>).judges
-      : undefined;
-  const entry =
-    typeof judges === "object" && judges !== null
-      ? (judges as Record<string, unknown>).antigravity
-      : undefined;
-  if (typeof entry !== "object" || entry === null) return DEFAULT_JUDGE;
-  const model = (entry as Record<string, unknown>).model;
-  const effort = (entry as Record<string, unknown>).effort;
-  if (typeof model !== "string") return DEFAULT_JUDGE;
-  if (effort === undefined || effort === null) return { model };
-  return typeof effort === "string" ? { model, effort } : DEFAULT_JUDGE;
 };

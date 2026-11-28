@@ -1,5 +1,5 @@
 // Ported from headroom Tests/LastDropTests/PermissionRulesTests.swift (see PORTING.md). The loading case is in
-// lastdrop-node's judge.test.ts.
+// lastdrop-node's permissionSettings.test.ts.
 import { describe, expect, it } from "vite-plus/test";
 
 import {

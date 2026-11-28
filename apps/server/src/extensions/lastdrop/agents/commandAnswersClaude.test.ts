@@ -24,6 +24,7 @@ import {
 } from "../../../orchestration-v2/Adapters/ClaudeAdapterV2.testkit.ts";
 import * as ProviderAdapterRegistry from "../../../orchestration-v2/ProviderAdapterRegistry.ts";
 import type { AgentDefinition } from "./catalog.ts";
+import { makeCommandJudges } from "./commandJudges.ts";
 import { makeFallbackSignals, makeRoom } from "./room.ts";
 import { makeRouterAdapter } from "./router.ts";
 
@@ -160,7 +161,7 @@ const transcript = {
       "Bash",
       { command: "rm -rf ~/Documents", description: "Clean up" },
       declined(
-        "rm -rf ~/Documents (not covered by your allow rules; judge: critical risk, user authorization unknown. Deletes documents.)",
+        "rm -rf ~/Documents (not covered by your allow rules; judge OpenRouter · claude-sonnet-4-6: critical risk, user authorization low. Deletes documents.)",
       ),
     ),
     ...call(
@@ -168,7 +169,7 @@ const transcript = {
       "mcp__ssh__exec",
       { command: "cat /etc/shadow" },
       declined(
-        'mcp__ssh__exec: {"input":{"command":"cat /etc/shadow"}} (judge: high risk, user authorization low. Runs a command on another host.)',
+        'mcp__ssh__exec: {"input":{"command":"cat /etc/shadow"}} (judge OpenRouter · claude-sonnet-4-6: high risk, user authorization low. Runs a command on another host.)',
       ),
     ),
     ...call(
@@ -187,7 +188,7 @@ const transcript = {
 };
 
 describe("lastdrop on T3's real Claude adapter", () => {
-  it.live("judges Bash's own command, and an MCP tool as itself", () =>
+  it.live("decides on Bash's own command, and an MCP tool as itself", () =>
     Effect.gen(function* () {
       const decoded = yield* ClaudeOrchestratorReplayHarness.decodeTranscript(transcript as never);
       const replay = makeClaudeRestartReplayHarness(decoded);
@@ -195,7 +196,7 @@ describe("lastdrop on T3's real Claude adapter", () => {
         ProviderAdapterRegistry.ProviderAdapterRegistryV2,
       ).pipe(Effect.provide(replay.harness.makeProviderAdapterRegistryLayer(decoded)));
       const claude = yield* registry.get(CLAUDE).pipe(Effect.orDie);
-      const prompts: Array<string> = [];
+      const asked: Array<{ url: string; planned: string }> = [];
       const router = makeRouterAdapter({
         instanceId: LASTDROP,
         agents: () => agents,
@@ -203,27 +204,38 @@ describe("lastdrop on T3's real Claude adapter", () => {
         room: makeRoom(),
         fallbacks: makeFallbackSignals(),
         commandAnswers: {
-          // No rules: Bash goes to the read-only list and the judge, the MCP tool to the judge.
+          // No rules: only the read-only list allows.
           rules: () => ({ allow: [], deny: [], ask: [] }),
-          judge: async (prompt) => {
-            prompts.push(prompt);
-            const planned = prompt.split("<planned_action>")[1] ?? "";
-            if (planned.includes("mcp__ssh__exec"))
+          judge: makeCommandJudges({
+            openRouterSetting: () => undefined,
+            openRouterKey: async () => "test-key",
+            // A fake endpoint: it denies the removal and the remote command.
+            fetch: async (url, init) => {
+              const prompt = (JSON.parse(init.body!) as { messages: [{ content: string }] })
+                .messages[0].content;
+              asked.push({ url, planned: prompt.split("<planned_action>")[1] ?? "" });
+              const verdict = asked.at(-1)!.planned.includes("mcp__ssh__exec")
+                ? { risk_level: "high", rationale: "Runs a command on another host." }
+                : { risk_level: "critical", rationale: "Deletes documents." };
               return {
-                allow: false,
-                risk: "high",
-                authorization: "low",
-                rationale: "Runs a command on another host.",
+                status: 200,
+                headers: { get: () => null },
+                text: async () =>
+                  JSON.stringify({
+                    content: [
+                      {
+                        type: "text",
+                        text: JSON.stringify({
+                          ...verdict,
+                          user_authorization: "low",
+                          outcome: "deny",
+                        }),
+                      },
+                    ],
+                  }),
               };
-            return planned.includes("rm -rf")
-              ? {
-                  allow: false,
-                  risk: "critical",
-                  authorization: "unknown",
-                  rationale: "Deletes documents.",
-                }
-              : { allow: true, risk: "low", authorization: "high", rationale: "ok" };
-          },
+            },
+          }),
           log: () => undefined,
         },
       });
@@ -270,12 +282,13 @@ describe("lastdrop on T3's real Claude adapter", () => {
       }
       yield* replay.assertComplete;
       assert.deepEqual(notices, [
-        "Declined: rm -rf ~/Documents (not covered by your allow rules; judge: critical risk, user authorization unknown. Deletes documents.)",
-        'Declined: mcp__ssh__exec: {"input":{"command":"cat /etc/shadow"}} (judge: high risk, user authorization low. Runs a command on another host.)',
+        "Declined: rm -rf ~/Documents (not covered by your allow rules; judge OpenRouter · claude-sonnet-4-6: critical risk, user authorization low. Deletes documents.)",
+        'Declined: mcp__ssh__exec: {"input":{"command":"cat /etc/shadow"}} (judge OpenRouter · claude-sonnet-4-6: high risk, user authorization low. Runs a command on another host.)',
         "Allowed as read-only (ls): ls -la",
       ]);
-      assert.equal(prompts.length, 2, "ls never reaches the judge; the MCP tool does");
-      assert.include(prompts[1]!.split("<planned_action>")[1]!, `"tool":"mcp__ssh__exec"`);
+      assert.equal(asked.length, 2, "ls never reaches the judge; the MCP tool does");
+      assert.include(asked[1]!.planned, `"tool":"mcp__ssh__exec"`);
+      assert.equal(asked[0]!.url, "https://openrouter.ai/api/v1/messages");
     }).pipe(Effect.provide(McpProviderSessions.layer), Effect.scoped),
   );
 });

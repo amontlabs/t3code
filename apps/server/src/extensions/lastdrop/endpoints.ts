@@ -16,8 +16,8 @@ import {
   type ProviderInstanceMutation,
 } from "@t3tools/contracts";
 import {
+  catalogEndpointJudges,
   ENDPOINT_INSTANCE_IDS,
-  ENDPOINT_PROVIDERS,
   ENDPOINT_TITLES,
   type EndpointInstance,
   type EndpointModel,
@@ -76,22 +76,7 @@ export function catalogFacts(json: unknown): CatalogFacts {
       if (!list.includes(step.model)) list.push(step.model);
     }
   }
-  const judges: Partial<Record<EndpointProvider, string>> = {};
-  const raw =
-    typeof json === "object" && json !== null
-      ? (json as Record<string, unknown>).judges
-      : undefined;
-  if (typeof raw === "object" && raw !== null) {
-    for (const provider of ENDPOINT_PROVIDERS) {
-      const entry = (raw as Record<string, unknown>)[provider];
-      const model =
-        typeof entry === "object" && entry !== null
-          ? (entry as Record<string, unknown>).model
-          : undefined;
-      if (typeof model === "string" && model.length > 0) judges[provider] = model;
-    }
-  }
-  return { models, judges };
+  return { models, judges: catalogEndpointJudges(json) };
 }
 
 /** The model the instance's roles are pinned to: the catalog's first, else Z.ai's strong default. */

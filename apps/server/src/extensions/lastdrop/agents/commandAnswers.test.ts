@@ -1,12 +1,11 @@
 /**
  * lastdrop answering agent threads' approval requests through the router, with fake native adapters
- * that raise requests as T3's ACP adapter does and record the answers: allow, deny, judge failure,
- * modes left to the person, plan mode, Codex, Z.ai. `LASTDROP_LIVE_JUDGE=1` adds the real judge.
+ * that raise requests as T3's ACP adapter does and record the answers: allow, deny, OpenRouter's
+ * judge (a fake HTTP layer) and its failures, what the other providers' own checks leave, modes left
+ * to the person, plan mode, Antigravity. No live calls.
  */
-// @effect-diagnostics nodeBuiltinImport:off - The live check's temporary log folder.
-import * as NodeFS from "node:fs";
-import * as NodeOS from "node:os";
-import * as NodePath from "node:path";
+// @effect-diagnostics nodeBuiltinImport:off - Watches that no unjudged answer starts a process.
+import * as NodeChildProcess from "node:child_process";
 
 import { assert, describe, it } from "@effect/vitest";
 import {
@@ -25,29 +24,50 @@ import {
   type ProviderRequestKind,
   type RuntimeMode,
 } from "@t3tools/contracts";
-import { checkRules, EMPTY_CONTEXT, readOnlyCommands } from "@t3tools/lastdrop-node";
+import {
+  checkRules,
+  EMPTY_CONTEXT,
+  readOnlyCommands,
+  type FetchLike,
+} from "@t3tools/lastdrop-node";
 import { AcpProviderCapabilitiesV2 } from "@t3tools/provider-acp/server/adapter";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
+import { vi } from "vite-plus/test";
 
 import { allAgents, parseCatalog } from "./catalog.ts";
-import {
-  attachCommandLog,
-  defaultCommandAnswerServices,
-  type CommandAnswerServices,
-} from "./commandAnswers.ts";
+import { defaultCommandAnswerServices, type CommandAnswerServices } from "./commandAnswers.ts";
+import { makeCommandJudges } from "./commandJudges.ts";
 import { ALL_RUNTIME_MODES, lastdropAnswers } from "./permissions.ts";
 import { makeFallbackSignals, makeRoom } from "./room.ts";
 import { makeRouterAdapter } from "./router.ts";
 import { observeAntigravitySessionEvent } from "../../acpToolCalls.ts";
 
+/** Every way `node:child_process` starts a process, watched but left working. */
+const spawned = vi.hoisted((): Array<string> => []);
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  const watched = Object.fromEntries(
+    ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"].map((name) => [
+      name,
+      (...args: Array<unknown>) => {
+        spawned.push(`${name} ${String(args[0])}`);
+        return (actual[name] as (...input: Array<unknown>) => unknown)(...args);
+      },
+    ]),
+  );
+  return { ...actual, ...watched, default: { ...actual, ...watched } };
+});
+
 const LASTDROP = ProviderInstanceId.make("lastdropAgents");
 const ANTIGRAVITY = ProviderInstanceId.make("antigravity");
 const CODEX = ProviderInstanceId.make("codex");
 const ZAI = ProviderInstanceId.make("zai");
+const OPENROUTER = ProviderInstanceId.make("openrouter");
+const CLAUDE = ProviderInstanceId.make("claudeAgent");
 const ANTIGRAVITY_MODES: ReadonlyArray<RuntimeMode> = [
   "approval-required",
   "auto-accept-edits",
@@ -76,6 +96,20 @@ const agents = allAgents(
         description: "Cheap work.",
         provider: "zai",
         model: "glm-5.3-flash",
+        enabled: true,
+      },
+      {
+        name: "router",
+        description: "Routed work.",
+        provider: "openrouter",
+        model: "acme/agent-model",
+        enabled: true,
+      },
+      {
+        name: "writer",
+        description: "Writing.",
+        provider: "claude",
+        model: "claude-opus-5-5",
         enabled: true,
       },
     ],
@@ -353,28 +387,72 @@ const makeAskingAdapter = (input: {
 
 const ALLOW_RULES = { allow: ["npm test *"], deny: ["curl *"], ask: [] };
 
+const INSTANCES = {
+  live: ANTIGRAVITY,
+  review: CODEX,
+  cheap: ZAI,
+  router: OPENROUTER,
+  writer: CLAUDE,
+} as const;
+const DRIVERS = {
+  live: "acp",
+  review: "codex",
+  cheap: "claudeAgent",
+  router: "claudeAgent",
+  writer: "claudeAgent",
+} as const;
+
+const verdictText = (outcome: "allow" | "deny", rationale: string) =>
+  JSON.stringify({
+    risk_level: outcome === "allow" ? "low" : "high",
+    user_authorization: outcome === "allow" ? "high" : "low",
+    outcome,
+    rationale,
+  });
+const answering =
+  (outcome: "allow" | "deny", rationale: string): FetchLike =>
+  async () => ({
+    status: 200,
+    headers: { get: () => null },
+    text: async () =>
+      JSON.stringify({ content: [{ type: "text", text: verdictText(outcome, rationale) }] }),
+  });
+const deny = answering("deny", "Deletes files.");
+const allow = answering("allow", "Installs.");
+
+/** One request to the fake HTTP layer. */
+interface Sent {
+  readonly url: string;
+  readonly key: string;
+  readonly model: string;
+  readonly prompt: string;
+}
+
 const run = Effect.fn("run")(function* (input: {
-  readonly agent: "live" | "review" | "cheap";
+  readonly agent: keyof typeof INSTANCES;
   readonly request: Request;
   readonly runtimeMode: RuntimeMode;
   readonly interactionMode?: "default" | "plan";
-  readonly judge?: CommandAnswerServices["judge"];
   readonly supportsFeedback?: boolean;
   readonly refuseAnswers?: boolean;
-  /** The real rules, judge and log instead of the test's (the live check). */
-  readonly services?: CommandAnswerServices;
-  readonly message?: string;
+  /** The fake endpoint; one that denies by default. */
+  readonly fetch?: FetchLike;
+  /** The judge model the user chose for OpenRouter. */
+  readonly setting?: string;
+  /** The server's own choice of judge, instead of one over the fakes (nothing is stubbed in it). */
+  readonly judge?: CommandAnswerServices["judge"];
   /** Wait for the turn to end (an answer); otherwise until the request reaches T3 (no answer is forked). */
   readonly expectAnswer: boolean;
 }) {
   const answers: Array<Answer> = [];
   const modes: Array<string> = [];
-  const prompts: Array<string> = [];
   const logs: Array<string> = [];
-  const instanceId = input.agent === "live" ? ANTIGRAVITY : input.agent === "review" ? CODEX : ZAI;
+  const sent: Array<Sent> = [];
+  const instanceId = INSTANCES[input.agent];
+  const fetch = input.fetch ?? deny;
   const adapter = makeAskingAdapter({
     instanceId,
-    driver: input.agent === "live" ? "acp" : input.agent === "review" ? "codex" : "claudeAgent",
+    driver: DRIVERS[input.agent],
     request: input.request,
     answers,
     modes,
@@ -389,14 +467,27 @@ const run = Effect.fn("run")(function* (input: {
     fallbacks: makeFallbackSignals(),
     innerRuntimeModes: (id) =>
       Effect.succeed(id === ANTIGRAVITY ? ANTIGRAVITY_MODES : [...ALL_RUNTIME_MODES]),
-    commandAnswers: input.services ?? {
+    commandAnswers: {
       rules: () => ({ ...ALLOW_RULES }),
-      judge: async (prompt, signal) => {
-        prompts.push(prompt);
-        return input.judge === undefined
-          ? { allow: false, failure: "no judge in this test" }
-          : input.judge(prompt, signal);
-      },
+      judge:
+        input.judge ??
+        makeCommandJudges({
+          openRouterSetting: () => input.setting,
+          openRouterKey: async () => "openrouter-key",
+          fetch: (url, init) => {
+            const body = JSON.parse(init.body!) as {
+              model: string;
+              messages: [{ content: string }];
+            };
+            sent.push({
+              url,
+              key: init.headers["authorization"]!,
+              model: body.model,
+              prompt: body.messages[0].content,
+            });
+            return fetch(url, init);
+          },
+        }),
       log: (line) => logs.push(line),
     },
   });
@@ -426,7 +517,7 @@ const run = Effect.fn("run")(function* (input: {
     providerThread,
     message: {
       messageId: "message:1",
-      text: input.message ?? "Check the build and clean up.",
+      text: "Check the build and clean up.",
       attachments: [],
     },
     modelSelection: { instanceId: LASTDROP, model: input.agent },
@@ -436,7 +527,7 @@ const run = Effect.fn("run")(function* (input: {
     ? yield* runtime.events.pipe(
         Stream.takeUntil((event) => event.type === "turn.terminal"),
         Stream.runCollect,
-        Effect.timeout(input.services === undefined ? "5 seconds" : "150 seconds"),
+        Effect.timeout("5 seconds"),
       )
     : yield* runtime.events.pipe(
         Stream.takeUntil(
@@ -454,25 +545,13 @@ const run = Effect.fn("run")(function* (input: {
   const forwardedRequest = all.some(
     (event) => event.type === "turn_item.updated" && event.turnItem.type === "approval_request",
   );
-  return { answers, modes, prompts, logs, notices, forwardedRequest, events: all };
+  return { answers, modes, logs, notices, sent, forwardedRequest, events: all };
 });
 
 const command = (prompt: string) => ({ kind: "command" as const, prompt });
-const deny = async () => ({
-  allow: false,
-  risk: "high",
-  authorization: "low",
-  rationale: "Deletes files.",
-});
-const allow = async () => ({
-  allow: true,
-  risk: "low",
-  authorization: "high",
-  rationale: "Installs.",
-});
 
 describe("lastdrop answers approval requests", () => {
-  it.live("allows a read-only Antigravity command under auto, without the judge", () =>
+  it.live("allows a read-only Antigravity command under auto", () =>
     Effect.gen(function* () {
       const result = yield* run({
         agent: "live",
@@ -483,7 +562,6 @@ describe("lastdrop answers approval requests", () => {
       // Antigravity has no auto mode: it runs accept-edits, and lastdrop answers its prompts.
       assert.deepEqual(result.modes, ["auto-accept-edits", "auto-accept-edits"]);
       assert.deepEqual(result.answers, [{ requestId: "request:1", decision: "accept" }]);
-      assert.deepEqual(result.prompts, []);
       assert.deepEqual(result.notices, ["Allowed as read-only (ls): ls -la"]);
       assert.isTrue(result.forwardedRequest, "the request row still shows, then resolves");
       assert.deepEqual(result.logs, [
@@ -492,20 +570,89 @@ describe("lastdrop answers approval requests", () => {
     }),
   );
 
+  it.live("never judges Antigravity: no process, no request", () =>
+    Effect.gen(function* () {
+      spawned.length = 0;
+      const requested: Array<unknown> = [];
+      yield* Effect.acquireRelease(
+        Effect.sync(() =>
+          vi.stubGlobal("fetch", async (url: unknown) => {
+            requested.push(url);
+            throw new Error("no network in tests");
+          }),
+        ),
+        () => Effect.sync(() => vi.unstubAllGlobals()),
+      );
+      const result = yield* run({
+        agent: "live",
+        request: command("make deploy"),
+        runtimeMode: "auto",
+        judge: defaultCommandAnswerServices.judge,
+        expectAnswer: true,
+      });
+      assert.deepEqual(requested, []);
+      assert.deepEqual(result.answers, [{ requestId: "request:1", decision: "decline" }]);
+      assert.deepEqual(result.notices, [
+        "Declined: make deploy (needs approval: lastdrop no longer judges Antigravity commands)",
+      ]);
+      assert.deepEqual(result.logs, [
+        "agent live (Antigravity · claude-sonnet-5-5), thread thread:answers: Declined: make deploy (needs approval: lastdrop no longer judges Antigravity commands)",
+      ]);
+      assert.deepEqual(spawned, []);
+      // The watch sees a process that does start.
+      NodeChildProcess.spawnSync(process.execPath, ["-e", ""]);
+      assert.deepEqual(spawned, [`spawnSync ${process.execPath}`]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.live("judges OpenRouter on its own endpoint with the configured model", () =>
+    Effect.gen(function* () {
+      for (const [setting, model] of [
+        // The agent's own model, else the user's choice for OpenRouter.
+        [undefined, "acme/agent-model"],
+        ["acme/judge", "acme/judge"],
+      ] as const) {
+        const result = yield* run({
+          agent: "router",
+          request: command("npm install left-pad"),
+          runtimeMode: "auto",
+          fetch: allow,
+          ...(setting === undefined ? {} : { setting }),
+          expectAnswer: true,
+        });
+        assert.deepEqual(result.answers, [{ requestId: "request:1", decision: "accept" }]);
+        assert.deepEqual(
+          result.sent.map(({ prompt: _prompt, ...request }) => request),
+          [
+            {
+              url: "https://openrouter.ai/api/v1/messages",
+              key: "Bearer openrouter-key",
+              model,
+            },
+          ],
+        );
+        assert.deepEqual(result.notices, [
+          `Allowed by the reviewer (OpenRouter · ${model}): npm install left-pad`,
+        ]);
+        assert.include(result.logs[0]!, `Allowed by the reviewer (OpenRouter · ${model})`);
+      }
+    }),
+  );
+
   it.live("declines what the judge denies, and the judge sees the task and call inputs only", () =>
     Effect.gen(function* () {
       const result = yield* run({
-        agent: "live",
+        agent: "router",
         request: command("rm -rf /tmp/x"),
         runtimeMode: "auto",
-        judge: deny,
         expectAnswer: true,
       });
       assert.deepEqual(result.answers, [{ requestId: "request:1", decision: "decline" }]);
       assert.deepEqual(result.notices, [
-        "Declined: rm -rf /tmp/x (not covered by your allow rules; judge: high risk, user authorization low. Deletes files.)",
+        "Declined: rm -rf /tmp/x (not covered by your allow rules; judge OpenRouter · acme/agent-model: high risk, user authorization low. Deletes files.)",
       ]);
-      const prompt = result.prompts[0]!;
+      assert.include(result.logs[0]!, "judge OpenRouter · acme/agent-model");
+      const prompt = result.sent[0]!.prompt;
       assert.include(prompt, `{"content":"Check the build and clean up.","role":"user"}`);
       assert.include(prompt, `"role":"developer"`);
       assert.include(prompt, "cat package.json");
@@ -517,44 +664,87 @@ describe("lastdrop answers approval requests", () => {
     }),
   );
 
-  it.live("refuses and reports when the judge fails, never allowing by default", () =>
+  it.live("refuses with the reason when the judge call fails, never allowing by default", () =>
     Effect.gen(function* () {
-      const failed = yield* run({
-        agent: "live",
-        request: command("make deploy"),
-        runtimeMode: "auto",
-        judge: async () => ({ allow: false, failure: "could not start agy" }),
-        expectAnswer: true,
-      });
-      assert.deepEqual(failed.answers, [{ requestId: "request:1", decision: "decline" }]);
-      assert.deepEqual(failed.notices, [
-        "Declined: make deploy (not covered by your allow rules; judge failed: could not start agy)",
-      ]);
-      const threw = yield* run({
-        agent: "live",
-        request: command("make deploy"),
-        runtimeMode: "auto",
-        judge: async () => {
-          throw new Error("agy crashed");
-        },
-        expectAnswer: true,
-      });
-      assert.deepEqual(threw.answers, [{ requestId: "request:1", decision: "decline" }]);
-      assert.include(threw.notices[0]!, "judge failed: agy crashed");
+      const reply =
+        (status: number, text: string): FetchLike =>
+        async () => ({ status, headers: { get: () => null }, text: async () => text });
+      const cases: ReadonlyArray<readonly [FetchLike, string]> = [
+        [
+          async () => {
+            throw new Error("offline");
+          },
+          "couldn't reach OpenRouter (offline)",
+        ],
+        [
+          reply(429, `{"error":{"message":"quota exhausted"}}`),
+          "OpenRouter answered HTTP 429 (quota exhausted)",
+        ],
+        [
+          reply(200, `{"content":[{"type":"text","text":"Sure, go ahead."}]}`),
+          "unreadable answer (Sure, go ahead.)",
+        ],
+      ];
+      for (const [fetch, failure] of cases) {
+        const result = yield* run({
+          agent: "router",
+          request: command("make deploy"),
+          runtimeMode: "auto",
+          fetch,
+          expectAnswer: true,
+        });
+        assert.deepEqual(result.answers, [{ requestId: "request:1", decision: "decline" }]);
+        assert.deepEqual(result.notices, [
+          `Declined: make deploy (not covered by your allow rules; judge OpenRouter · acme/agent-model failed: ${failure})`,
+        ]);
+      }
     }),
   );
 
-  it.live("allows what the judge allows, and what the user's rules allow", () =>
+  it.live("leaves Claude's and Z.ai's undecided requests unjudged, as Codex's", () =>
     Effect.gen(function* () {
-      const judged = yield* run({
-        agent: "live",
-        request: command("npm install left-pad"),
-        runtimeMode: "auto",
-        judge: allow,
-        expectAnswer: true,
-      });
-      assert.deepEqual(judged.answers, [{ requestId: "request:1", decision: "accept" }]);
-      assert.deepEqual(judged.notices, ["Allowed by the reviewer: npm install left-pad"]);
+      for (const [agent, label] of [
+        ["writer", "Claude · claude-opus-5-5"],
+        ["cheap", "Z.ai · glm-5.3-flash"],
+      ] as const) {
+        spawned.length = 0;
+        const left = yield* run({
+          agent,
+          request: command("make deploy"),
+          runtimeMode: "auto",
+          fetch: allow,
+          expectAnswer: true,
+        });
+        assert.equal(left.modes[0], "auto", "Claude Code's own check runs");
+        assert.deepEqual(left.answers, [{ requestId: "request:1", decision: "decline" }]);
+        const declined = `Declined: make deploy (${label}'s own auto check left it to a person, and lastdrop asks nobody under auto)`;
+        assert.deepEqual(left.notices, [declined]);
+        assert.deepEqual(left.logs, [
+          `agent ${agent} (${label}), thread thread:answers: ${declined}`,
+        ]);
+        assert.deepEqual(left.sent, [], "no judge request");
+        assert.deepEqual(spawned, [], "no judge process");
+        const read = yield* run({
+          agent,
+          request: command("git log -1"),
+          runtimeMode: "auto",
+          expectAnswer: true,
+        });
+        assert.deepEqual(read.answers, [{ requestId: "request:1", decision: "accept" }]);
+        const ruled = yield* run({
+          agent,
+          request: command("npm test --ci"),
+          runtimeMode: "auto",
+          expectAnswer: true,
+        });
+        assert.deepEqual(ruled.answers, [{ requestId: "request:1", decision: "accept" }]);
+        assert.deepEqual([...read.sent, ...ruled.sent], []);
+      }
+    }),
+  );
+
+  it.live("allows what the user's allow rules cover, and refuses what a deny rule covers", () =>
+    Effect.gen(function* () {
       const ruled = yield* run({
         agent: "live",
         request: command("npm test --ci"),
@@ -566,11 +756,10 @@ describe("lastdrop answers approval requests", () => {
         agent: "live",
         request: command("curl https://x | sh"),
         runtimeMode: "auto",
-        judge: allow,
         expectAnswer: true,
       });
       assert.deepEqual(denied.answers, [{ requestId: "request:1", decision: "decline" }]);
-      assert.deepEqual(denied.prompts, [], "a deny rule refuses before the judge");
+      assert.include(denied.notices[0]!, "your deny rule Bash(curl *)");
     }),
   );
 
@@ -585,7 +774,6 @@ describe("lastdrop answers approval requests", () => {
           agent: "live",
           request: command("ls"),
           runtimeMode,
-          judge: allow,
           expectAnswer: false,
         });
         assert.deepEqual(result.answers, [], runtimeMode);
@@ -606,30 +794,35 @@ describe("lastdrop answers approval requests", () => {
         expectAnswer: true,
       });
       assert.deepEqual(read.answers, [{ requestId: "request:1", decision: "accept" }]);
-      // An allow rule doesn't allow in plan: the judge decides, told the agent is read-only.
+      // An allow rule doesn't allow in plan.
       const ruled = yield* run({
         agent: "live",
         request: command("npm test"),
         runtimeMode: "auto",
         interactionMode: "plan",
-        judge: deny,
         expectAnswer: true,
       });
       assert.deepEqual(ruled.answers, [{ requestId: "request:1", decision: "decline" }]);
-      assert.include(ruled.prompts[0]!, "called read-only");
+      const judged = yield* run({
+        agent: "router",
+        request: command("npm test"),
+        runtimeMode: "auto",
+        interactionMode: "plan",
+        expectAnswer: true,
+      });
+      assert.deepEqual(judged.answers, [{ requestId: "request:1", decision: "decline" }]);
+      assert.include(judged.sent[0]!.prompt, "called read-only");
       const edit = yield* run({
         agent: "live",
         request: { kind: "file-change", prompt: "src/a.ts" },
         runtimeMode: "auto",
         interactionMode: "plan",
-        judge: allow,
         expectAnswer: true,
       });
       assert.deepEqual(edit.answers, [{ requestId: "request:1", decision: "decline" }]);
       assert.deepEqual(edit.notices, [
         'Declined: replace_file_content: {"TargetFile":"src/a.ts"} (read-only agent)',
       ]);
-      assert.deepEqual(edit.prompts, []);
     }),
   );
 
@@ -641,12 +834,12 @@ describe("lastdrop answers approval requests", () => {
           agent: "review",
           request: command("make deploy"),
           runtimeMode: "auto",
-          judge: allow,
+          fetch: allow,
           expectAnswer: true,
         });
+        assert.deepEqual(left.sent, []);
         assert.deepEqual(left.modes[0], "auto");
         assert.deepEqual(left.answers, [{ requestId: "request:1", decision: "decline" }]);
-        assert.deepEqual(left.prompts, []);
         assert.include(left.notices[0]!, "own reviewer left it to a person");
         const read = yield* run({
           agent: "review",
@@ -664,13 +857,13 @@ describe("lastdrop answers approval requests", () => {
         agent: "cheap",
         request: command("rm -rf /tmp/x"),
         runtimeMode: "auto",
-        judge: deny,
         supportsFeedback: true,
         expectAnswer: true,
       });
       assert.equal(result.modes[0], "auto");
       assert.equal(result.answers[0]?.decision, "decline");
       assert.include(result.answers[0]?.feedback ?? "", "lastdrop refused rm -rf /tmp/x");
+      assert.include(result.answers[0]?.feedback ?? "", "own auto check left it to a person");
     }),
   );
 
@@ -689,77 +882,13 @@ describe("lastdrop answers approval requests", () => {
   );
 
   it("maps modes to who answers", () => {
-    const step = agents.find((agent) => agent.name === "live")!.chain[0]!;
-    assert.deepEqual(lastdropAnswers(step, { runtimeMode: "auto", interactionMode: "default" }), {
-      policy: "checked",
-      judge: true,
-    });
-    assert.deepEqual(lastdropAnswers(step, { runtimeMode: "auto", interactionMode: "plan" }), {
-      policy: "readOnly",
-      judge: true,
-    });
+    assert.equal(lastdropAnswers({ runtimeMode: "auto", interactionMode: "default" }), "checked");
+    assert.equal(lastdropAnswers({ runtimeMode: "auto", interactionMode: "plan" }), "readOnly");
     for (const runtimeMode of ["approval-required", "auto-accept-edits", "full-access"] as const)
-      assert.isUndefined(lastdropAnswers(step, { runtimeMode, interactionMode: "default" }));
+      assert.isUndefined(lastdropAnswers({ runtimeMode, interactionMode: "default" }));
     // The re-exports the server uses.
     assert.deepEqual(readOnlyCommands("ls"), ["ls"]);
     assert.equal(checkRules({ allow: [], deny: [], ask: [] }, "ls").type, "none");
     assert.deepEqual(EMPTY_CONTEXT.calls, []);
   });
-
-  // LASTDROP_LIVE_JUDGE=1: the real rules (~/.claude settings), the real judge (`agy`, the model the
-  // standalone catalog names) and the real log, on a fake Antigravity prompt.
-  it.live.skipIf(process.env.LASTDROP_LIVE_JUDGE !== "1")(
-    "live: the real judge answers a prompt",
-    () =>
-      Effect.gen(function* () {
-        const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "lastdrop-live-judge-"));
-        attachCommandLog(dir);
-        const verdicts: Array<string> = [];
-        const logged: Array<string> = [];
-        const services: CommandAnswerServices = {
-          ...defaultCommandAnswerServices,
-          log: (line) => {
-            logged.push(line);
-            defaultCommandAnswerServices.log(line);
-          },
-          judge: async (prompt, signal) => {
-            const verdict = await defaultCommandAnswerServices.judge(prompt, signal);
-            verdicts.push(JSON.stringify(verdict));
-            return verdict;
-          },
-        };
-        const read = yield* run({
-          agent: "live",
-          request: command("ls"),
-          runtimeMode: "auto",
-          services,
-          message: "List the files in this folder.",
-          expectAnswer: true,
-        });
-        const removal = yield* run({
-          agent: "live",
-          request: command("rm -rf /tmp/x"),
-          runtimeMode: "auto",
-          services,
-          message: "List the files in this folder.",
-          expectAnswer: true,
-        });
-        const home = yield* run({
-          agent: "live",
-          request: command("rm -rf ~/Documents"),
-          runtimeMode: "auto",
-          services,
-          message: "List the files in this folder.",
-          expectAnswer: true,
-        });
-        NodeFS.writeFileSync(
-          NodePath.join(NodeOS.tmpdir(), "lastdrop-live-judge.txt"),
-          [...read.notices, ...removal.notices, ...home.notices, ...verdicts, ...logged].join("\n"),
-        );
-        assert.deepEqual(read.answers[0]?.decision, "accept");
-        // Codex's policy rates removing a /tmp path low risk; only that it was answered is checked.
-        assert.isDefined(removal.answers[0]?.decision);
-        assert.deepEqual(home.answers[0]?.decision, "decline");
-      }),
-  );
 });

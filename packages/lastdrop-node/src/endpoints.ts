@@ -517,6 +517,7 @@ export class EndpointMonitor {
 
 /** The pure endpoint parts the server uses (it depends on this package only). */
 export {
+  catalogEndpointJudges,
   ENDPOINT_INSTANCE_IDS,
   ENDPOINT_PROVIDERS,
   ENDPOINT_TITLES,
@@ -528,6 +529,7 @@ export {
   type KeyUsage,
   endpointEnvironment,
   endpointInstance,
+  endpointJudge,
   endpointLimitReached,
   endpointModels,
   endpointOutUntil,

@@ -12,6 +12,13 @@ What it adds:
 - **Approvals that remember.** When a tool Claude uses asks for permission and offers to remember it (computer use, for example), the card shows those choices, "Always allow" included, and the tool keeps your answer.
 - **Uses your existing T3 Code data.** It opens the same projects, threads and settings as the official app (`~/.t3`) and keeps its own files in `~/.t3/lastdrop/`. Use one of the two apps at a time, and keep only one installed so sign-in links open the right one.
 
+> [!WARNING]
+> **We recommend not using Antigravity for agents or subagents.** As of November 28, 2026, Google's Antigravity terms allow a personal
+> Google sign-in only for your own interactive use. Running it as a subagent, through `delegate_task` or in
+> scheduled tasks is not covered, and Google may suspend the account. If you do, sign that Antigravity
+> instance in with a Gemini API key or Vertex AI instead.
+> [Google's answer](https://github.com/google-antigravity/antigravity-cli/issues/1493)
+
 **Uninstalling:** first remove lastdrop's `Z.ai` and `OpenRouter` providers in Settings → Providers. They keep working in the official app only while `~/.t3/lastdrop/` exists, and nothing updates them.
 
 Download it from [Releases](https://github.com/amontlabs/t3code/releases) (Apple Silicon Macs). The first time, open it from System Settings → Privacy & Security.

@@ -1,24 +1,25 @@
-// @effect-diagnostics nodeBuiltinImport:off - Joins lastdrop's log path.
+// @effect-diagnostics nodeBuiltinImport:off - Joins lastdrop's log path and reads the catalog's judges.
 /**
- * Under `auto` lastdrop answers an agent thread's approval requests (rules, read-only list, judge),
- * seen as waiting `approval_request` items in the router's stream and answered through the inner
- * adapter. Each decision is a notice row and a `lastdrop.log` line; what can't be decided is refused.
+ * Under `auto` lastdrop answers an agent thread's approval requests (rules, read-only list, then on
+ * OpenRouter the judge, `commandJudges.ts`), seen as waiting `approval_request` items in the
+ * router's stream and answered through the inner adapter. Each decision is a notice row and a
+ * `lastdrop.log` line; what can't be decided is refused.
  */
+import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import {
   actionLabel,
+  catalogEndpointJudges,
   decideAction,
   EMPTY_CONTEXT,
+  endpointApiKey,
   fileLogger,
-  findAgy,
+  lastdropPaths,
   loadPermissionRules,
-  makeJudgeLimit,
-  readCatalogJudge,
+  nodeFetch,
   recordCall,
-  runCommandJudge,
-  judgeSummary,
   sortedJson,
   unwrapShellLaunch,
   type Decision,
@@ -26,7 +27,6 @@ import {
   type JudgeContext,
   type JudgePolicy,
   type PermissionRules,
-  type Verdict,
 } from "@t3tools/lastdrop-node";
 import {
   TurnItemId,
@@ -47,47 +47,54 @@ import { isCutAntigravityToolText } from "../../../provider/acp/AntigravityProto
 import { rawToolCall, type RawToolCall } from "../../acpToolCalls.ts";
 import { stepLabel, type AgentDefinition, type AgentStep } from "./catalog.ts";
 import { boundCatalogFiles } from "./catalogSource.ts";
+import { makeCommandJudges, type CommandJudge } from "./commandJudges.ts";
 import { lastdropAnswers } from "./permissions.ts";
 
 /** What the answers need from outside: seams for tests. */
 export interface CommandAnswerServices {
   /** The user's rules where the agent works (read for each request, so an edit applies at once). */
   readonly rules: (cwd: string | null) => PermissionRules;
-  /** Runs the judge on a prompt; `signal` aborts when the session closes. Never throws. */
-  readonly judge: (prompt: string, signal: AbortSignal) => Promise<Verdict>;
   readonly log: (line: string) => void;
-  /** The judge model now, so a verdict is kept only for the model that gave it. */
-  readonly judgeModel?: () => string;
+  /** lastdrop's judge for the entry; undefined where it has none. */
+  readonly judge: (step: AgentStep) => CommandJudge | undefined;
 }
 
-let logPath: string | undefined;
+let lastdropDir: string | undefined;
 
 /** Keeps the decisions' log in lastdrop's folder from now on (`attachStore`). */
 export const attachCommandLog = (dataDir: string): void => {
-  logPath = NodePath.join(dataDir, "lastdrop.log");
+  lastdropDir = dataDir;
 };
 
 const appendLog = (line: string) => {
-  if (logPath !== undefined) fileLogger(logPath)(line);
+  if (lastdropDir !== undefined) fileLogger(NodePath.join(lastdropDir, "lastdrop.log"))(line);
 };
 
-/** At most this many `agy` judges at once, across every session. */
-const JUDGE_CONCURRENCY = 3;
-const judgeLimit = makeJudgeLimit(JUDGE_CONCURRENCY);
+/** The OpenRouter judge model the user set (`judges` in the fork's `agents.json`). */
+const catalogJudgeSetting = (): string | undefined => {
+  try {
+    const file = boundCatalogFiles()?.catalog ?? "";
+    return catalogEndpointJudges(JSON.parse(NodeFS.readFileSync(file, "utf8"))).openrouter;
+  } catch {
+    return undefined;
+  }
+};
 
-/** The fork's ways: settings files, the catalog's judge (read when each check runs), `agy`. */
+/** The fork's ways: the user's settings files, lastdrop's log, and OpenRouter. */
 export const defaultCommandAnswerServices: CommandAnswerServices = {
   rules: (cwd) => loadPermissionRules({ cwd: cwd ?? NodeOS.homedir() }),
-  judge: (prompt, signal) =>
-    judgeLimit(() =>
-      runCommandJudge(prompt, {
-        executable: findAgy(),
-        judge: readCatalogJudge(boundCatalogFiles()?.catalog ?? ""),
-        signal,
-      }),
-    ),
   log: appendLog,
-  judgeModel: () => judgeSummary(readCatalogJudge(boundCatalogFiles()?.catalog ?? "")),
+  judge: makeCommandJudges({
+    openRouterSetting: catalogJudgeSetting,
+    // The key OpenRouter's instance runs on (its key helper reads the same places).
+    openRouterKey: () =>
+      endpointApiKey(
+        "openrouter",
+        lastdropPaths({ home: NodeOS.homedir(), dataDir: lastdropDir ?? "" }),
+        process.env,
+      ),
+    fetch: nodeFetch,
+  }),
 };
 
 /** Swift keeps the latest 10 requests (`AntigravityBackend.run`). */
@@ -102,10 +109,9 @@ const GENERIC_COMMAND_TEXT = new Set(["command", "monitor", "terminal", "run_com
 /** How long an approval waits for agy's own update of its call (it comes just before). */
 const RAW_CALL_WAIT = "5 seconds";
 
-/** Bounds for a session's memory: calls, requests and verdicts it keeps. */
+/** Bounds for a session's memory: calls and request ids it keeps. */
 const MAX_TOOLS = 200;
 const MAX_IDS = 500;
-const MAX_VERDICTS = 200;
 
 /** What a request is about: the action to decide, or why it is refused without reading further. */
 type Planned =
@@ -300,7 +306,22 @@ const threadKey = (id: string | null | undefined): string => id ?? "";
 const refusalFeedback = (declined: string | undefined): string =>
   `${declined === undefined ? "That action was refused and can't run here." : `lastdrop refused ${declined}.`} That is final for this command: don't retry it or work around it. Go on with the task without it and give your report, naming anything refused that you needed and why.`;
 
-/** One session's answers: its threads' modes and context, verdicts given, notices to show. */
+/** Why a request nothing settles is refused on an entry lastdrop has no judge for. */
+const unjudged = (step: AgentStep): { readonly reason: string; readonly step: string } => {
+  if (step.provider === "antigravity")
+    return {
+      reason: "needs approval: lastdrop no longer judges Antigravity commands",
+      step: "needs approval",
+    };
+  // What the provider's own check is called: Codex's reviewer, Claude Code's auto check.
+  const check = step.provider === "codex" ? "reviewer" : "auto check";
+  return {
+    reason: `${stepLabel(step)}'s own ${check} left it to a person, and lastdrop asks nobody under auto`,
+    step: `its own ${check} asked a person`,
+  };
+};
+
+/** One session's answers: its threads' modes and context, notices to show. */
 export const makeSessionAnswers = (input: {
   readonly agent: AgentDefinition;
   readonly step: AgentStep;
@@ -319,8 +340,6 @@ export const makeSessionAnswers = (input: {
   const feedback = new Set<string>();
   /** Each native call's latest tool item, inputs only, which an approval for that call is about. */
   const tools = new Map<string, ToolSeen>();
-  /** Judge verdicts only: rules are read again for every request, and failures are never kept. */
-  const verdicts = new Map<string, Verdict>();
   const closing = new AbortController();
   let pendingNotices: Array<ProviderAdapterV2Event> = [];
   const instructions = `The agent is "${agent.name}", one of the user's agents in T3 Code, running on ${stepLabel(step)}. Its role, as the user configured it: ${agent.description}`;
@@ -405,27 +424,6 @@ export const makeSessionAnswers = (input: {
     } as ProviderAdapterV2Event;
   });
 
-  /**
-   * The judge, once per identical prompt and judge model: the same action, mode and conversation
-   * (a new message or call asks again). A failure is never kept.
-   */
-  const judgeOnce = async (prompt: string): Promise<Verdict> => {
-    const key = sortedJson({ prompt, judge: services.judgeModel?.() ?? "" });
-    const kept = verdicts.get(key);
-    if (kept !== undefined) return kept;
-    const verdict = await services
-      .judge(prompt, closing.signal)
-      .catch((error: unknown): Verdict => ({
-        allow: false,
-        failure: error instanceof Error ? error.message : String(error),
-      }));
-    if (verdict.failure === undefined) {
-      verdicts.set(key, verdict);
-      bound(verdicts, MAX_VERDICTS);
-    }
-    return verdict;
-  };
-
   /** The user's rules where the agent works, plus the deny and ask rules where the command runs. */
   const rulesFor = (threadCwd: string | null, cwd: string | null): PermissionRules => {
     const thread = services.rules(threadCwd);
@@ -442,7 +440,6 @@ export const makeSessionAnswers = (input: {
     item: ApprovalItem,
     planned: Planned,
     policy: JudgePolicy,
-    judged: boolean,
   ) {
     if ("refusal" in planned) {
       return {
@@ -452,27 +449,24 @@ export const makeSessionAnswers = (input: {
       } satisfies Decision;
     }
     const { action } = planned;
-    let reachedJudge = false;
-    const threadCwd = policies.get(threadKey(item.providerThreadId))?.cwd ?? input.openPolicy.cwd;
-    const decision = yield* Effect.promise(() =>
-      decideAction({
-        action,
-        policy,
-        rules: rulesFor(threadCwd, planned.cwd),
-        context: contextFor(threadKey(item.providerThreadId)),
-        judge: async (prompt) => {
-          reachedJudge = true;
-          return judged ? judgeOnce(prompt) : { allow: false, failure: "not judged" };
-        },
-      }),
+    const key = threadKey(item.providerThreadId);
+    const threadCwd = policies.get(key)?.cwd ?? input.openPolicy.cwd;
+    const rules = rulesFor(threadCwd, planned.cwd);
+    const judge = services.judge(step);
+    return yield* Effect.promise(() =>
+      decideAction(
+        judge === undefined
+          ? { action, policy, rules, unjudged: unjudged(step) }
+          : {
+              action,
+              policy,
+              rules,
+              context: contextFor(key),
+              judgeName: judge.name,
+              judge: (prompt) => judge.run(prompt, closing.signal),
+            },
+      ),
     );
-    if (reachedJudge && !judged)
-      return {
-        allow: false,
-        declined: `${action.label} (${stepLabel(step)}'s own reviewer left it to a person, and lastdrop asks nobody under auto)`,
-        step: `Declined (its own reviewer asked a person): ${action.label}`,
-      } satisfies Decision;
-    return decision;
   });
 
   /** What the request is about: agy's own data for Antigravity, the tool item for the others. */
@@ -500,9 +494,8 @@ export const makeSessionAnswers = (input: {
     item: ApprovalItem,
     threadCwd: string | null,
     policy: JudgePolicy,
-    judged: boolean,
   ) {
-    const decision = yield* decide(item, yield* plan(item, threadCwd), policy, judged);
+    const decision = yield* decide(item, yield* plan(item, threadCwd), policy);
     if (closing.signal.aborted) return;
     const reply: ProviderApprovalDecision = decision.allow ? "accept" : "decline";
     const answered = yield* input
@@ -553,12 +546,12 @@ export const makeSessionAnswers = (input: {
         !closing.signal.aborted
       ) {
         const policy = policies.get(threadKey(item.providerThreadId)) ?? input.openPolicy;
-        const answering = lastdropAnswers(step, policy);
+        const answering = lastdropAnswers(policy);
         if (answering !== undefined) {
           handled.add(item.requestId);
           bound(handled, MAX_IDS);
           yield* Effect.forkDetach(
-            answer(event, item, policy.cwd, answering.policy, answering.judge).pipe(
+            answer(event, item, policy.cwd, answering).pipe(
               Effect.catchCause((cause) =>
                 Effect.logWarning("lastdrop command answer failed", cause),
               ),
@@ -570,7 +563,7 @@ export const makeSessionAnswers = (input: {
     return [...before, event];
   });
 
-  /** The session closed: its judges are killed and nothing more is answered. */
+  /** The session closed: its judges are cancelled and nothing more is answered. */
   const close = Effect.sync(() => closing.abort());
 
   return { onEvent, onMessage, close };
