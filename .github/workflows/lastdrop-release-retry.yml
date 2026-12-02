@@ -1,12 +1,21 @@
 name: lastdrop release retry
 
 # GitHub's free macOS arm64 runners are sometimes all busy: a release job that no runner picks up
-# is cancelled after 15 minutes ("The job was not acquired by Runner of type hosted"), and a rerun
-# minutes later usually gets one. GitHub also keeps disabling lastdrop-release.yml on this fork,
-# and a run that finishes or a tag pushed while it is disabled starts no workflow_run or push run,
-# so this checks the newest fork tag on a schedule instead. See FORK.md, "Releases".
+# is cancelled after 15 minutes ("The job was not acquired by Runner of type hosted"), and a fresh
+# dispatch minutes later usually gets one. GitHub also keeps disabling lastdrop-release.yml on this
+# fork (state disabled_manually), and `gh run rerun` right after re-enabling can wedge the run in
+# `queued` with zero jobs, so retries always dispatch a fresh run with `gh workflow run --ref`.
+#
+# Runs immediately on fork tag pushes and non-success release completions (watching until a macOS
+# runner acquires the job, retrying up to 6 times), with a schedule fallback in case GitHub
+# disabled lastdrop-release.yml or dropped a trigger. See FORK.md, "Releases".
 
 on:
+  push:
+    tags: ["v*-ld.*"]
+  workflow_run:
+    workflows: ["lastdrop release"]
+    types: [completed]
   schedule:
     - cron: "*/10 * * * *"
   workflow_dispatch:
@@ -21,49 +30,150 @@ concurrency:
 
 jobs:
   retry:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion != 'success'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 180
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
+      EVENT_NAME: ${{ github.event_name }}
     steps:
-      - name: Rerun the newest release if no runner took it
+      - name: Watch and retry the newest release until a runner takes it
         shell: bash
         run: |
           set -euo pipefail
-          # Only the newest tag: publishing an older one late with --latest would point the update
-          # feed back at an older version.
-          tag="$(gh api --paginate "repos/$REPO/git/matching-refs/tags/v" --jq '.[].ref' |
-            sed 's#^refs/tags/##' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+-ld\.[0-9]+$' | sort -V | tail -1)"
-          [[ -n "$tag" ]] || { echo "No fork tag."; exit 0; }
-          if gh api --silent "repos/$REPO/releases/tags/$tag" 2>/dev/null; then
-            echo "$tag is released."
-            exit 0
-          fi
-          enable() { gh api --silent -X PUT "repos/$REPO/actions/workflows/lastdrop-release.yml/enable"; }
+          MAX_RUNS=7
+          POLL_SECONDS=60
+          RETRY_DELAY_SECONDS=180
+          WEDGED_SECONDS=180
 
-          run="$(gh api "repos/$REPO/actions/workflows/lastdrop-release.yml/runs?branch=$tag&per_page=1" \
-            --jq '.workflow_runs[0] // empty | "\(.id) \(.status) \(.run_attempt)"')"
-          if [[ -z "$run" ]]; then
+          newest_tag() {
+            gh api --paginate "repos/$REPO/git/matching-refs/tags/v" --jq '.[].ref' |
+              sed 's#^refs/tags/##' | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+-ld\.[0-9]+$' || true; } |
+              sort -V | tail -1
+          }
+
+          enable() {
+            gh api --silent -X PUT "repos/$REPO/actions/workflows/lastdrop-release.yml/enable"
+            for _ in 1 2 3 4 5; do
+              if [[ "$(gh api "repos/$REPO/actions/workflows/lastdrop-release.yml" --jq '.state')" == "active" ]]; then
+                return 0
+              fi
+              sleep 2
+            done
+          }
+
+          dispatch_release() {
+            local tag="$1" prev_id="$2"
             enable
-            gh workflow run lastdrop-release.yml --repo "$REPO" --ref "$tag"
-            echo "$tag had no release run; started one." | tee -a "$GITHUB_STEP_SUMMARY"
-            exit 0
+            if ! gh workflow run lastdrop-release.yml --repo "$REPO" --ref "$tag"; then
+              sleep 5
+              enable
+              gh workflow run lastdrop-release.yml --repo "$REPO" --ref "$tag"
+            fi
+            for _ in $(seq 1 12); do
+              sleep 5
+              local newest_id
+              newest_id="$(gh api "repos/$REPO/actions/workflows/lastdrop-release.yml/runs?branch=$tag&per_page=1" \
+                --jq '.workflow_runs[0].id // empty')"
+              if [[ -n "$newest_id" && "$newest_id" != "$prev_id" ]]; then
+                return 0
+              fi
+            done
+            echo "::warning::Dispatched lastdrop-release.yml for $tag, but no new run appeared within 60s."
+            return 1
+          }
+
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            # Give lastdrop-release.yml time to register its own push run before checking.
+            sleep 30
           fi
-          read -r id status attempt <<<"$run"
-          [[ "$status" == "completed" ]] || { echo "$tag run $id is $status."; exit 0; }
-          state="$(gh api "repos/$REPO/actions/runs/$id/attempts/$attempt/jobs" \
-            --jq '[.jobs[] | select(.name == "Release macOS arm64")][0]
-                  | if . != null and .conclusion == "cancelled" and ((.runner_name // "") == "")
-                    then "unacquired" else "ran" end')"
-          if [[ "$state" != "unacquired" ]]; then
-            echo "$tag attempt $attempt ran on a runner; a failed build is not retried."
-            exit 0
-          fi
-          if (( attempt > 6 )); then
-            echo "::warning::No macOS runner took $tag after 6 retries. Rerun it by hand later."
-            exit 0
-          fi
-          enable
-          gh run rerun "$id" --repo "$REPO"
-          echo "Retry $attempt of $tag (run $id)." | tee -a "$GITHUB_STEP_SUMMARY"
+
+          watched_tag=""
+          while true; do
+            # Only the newest tag: publishing an older one late with --latest would point the update
+            # feed back at an older version.
+            tag="$(newest_tag)"
+            [[ -n "$tag" ]] || { echo "No fork tag."; exit 0; }
+            if [[ -n "$watched_tag" && "$tag" != "$watched_tag" ]]; then
+              echo "$watched_tag superseded by $tag; stopping."
+              exit 0
+            fi
+            watched_tag="$tag"
+
+            if gh api --silent "repos/$REPO/releases/tags/$tag" 2>/dev/null; then
+              echo "$tag is released."
+              exit 0
+            fi
+
+            runs_json="$(gh api "repos/$REPO/actions/workflows/lastdrop-release.yml/runs?branch=$tag&per_page=1")"
+            total_count="$(jq -r '.total_count // 0' <<<"$runs_json")"
+            run_row="$(jq -r '.workflow_runs[0] // empty
+              | "\(.id) \(.status) \(.conclusion // "-") \(.updated_at // "")"' <<<"$runs_json")"
+
+            if [[ -z "$run_row" ]]; then
+              dispatch_release "$tag" ""
+              echo "$tag had no release run; started one." | tee -a "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+
+            read -r id status conclusion updated_at <<<"$run_row"
+            jobs_json="$(gh api "repos/$REPO/actions/runs/$id/jobs")"
+            state="$(jq -r \
+              --arg run_status "$status" \
+              --arg run_conclusion "$conclusion" \
+              --arg updated_at "$updated_at" \
+              --argjson wedged_sec "$WEDGED_SECONDS" \
+              '([.jobs[] | select(.name == "Release macOS arm64")][0]) as $job
+               | (($job.runner_name // "") != "") as $has_runner
+               | if $has_runner then "acquired"
+                 elif $run_status != "completed" then
+                   if $job != null and $job.status != "completed" then "waiting"
+                   elif (now - ($updated_at | try fromdateiso8601 catch now)) < $wedged_sec then "waiting"
+                   else "wedged"
+                   end
+                 elif $job != null and ($job.conclusion == "cancelled" or ($job.conclusion == "failure" and (($job.steps // []) | length) == 0)) then
+                   "unacquired"
+                 elif $job == null and ($run_conclusion == "cancelled" or $run_conclusion == "failure") then
+                   "unacquired"
+                 else "ran"
+                 end' <<<"$jobs_json")"
+
+            case "$state" in
+              acquired)
+                if [[ "$status" == "completed" ]]; then
+                  echo "$tag run $id ran on a runner ($conclusion); a failed build is not retried."
+                else
+                  echo "$tag run $id was acquired by a runner; done."
+                fi
+                exit 0
+                ;;
+              ran)
+                echo "$tag run $id finished ($conclusion) without a runner shortage; not retrying."
+                exit 0
+                ;;
+              waiting)
+                echo "$tag run $id is $status waiting for a macOS runner."
+                sleep "$POLL_SECONDS"
+                continue
+                ;;
+              unacquired|wedged)
+                if (( total_count >= MAX_RUNS )); then
+                  echo "::warning::No macOS runner took $tag after $((MAX_RUNS - 1)) retries ($total_count runs). Dispatch lastdrop-release.yml by hand later."
+                  exit 0
+                fi
+                if [[ "$state" == "unacquired" ]]; then
+                  wait_sec="$(jq -n --arg updated "$updated_at" --argjson delay "$RETRY_DELAY_SECONDS" \
+                    '($delay - (now - ($updated | try fromdateiso8601 catch now) | floor))
+                     | if . <= 0 then 0 elif . > $delay then $delay else . end')"
+                  if (( wait_sec > 0 )); then
+                    echo "$tag run $id got no runner; waiting ${wait_sec}s before retry $total_count."
+                    sleep "$((wait_sec + 1))"
+                    continue
+                  fi
+                fi
+                dispatch_release "$tag" "$id"
+                echo "Retry $total_count of $tag (previous run $id was $state)." | tee -a "$GITHUB_STEP_SUMMARY"
+                ;;
+            esac
+          done
