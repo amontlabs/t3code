@@ -101,8 +101,8 @@ export interface DecideInput {
   readonly troubled?: (account: string) => boolean;
   readonly newSessionId: () => string;
   /**
-   * Where new work goes: `pickForThread` for a main thread; a delegated child passes `pick` with its
-   * ceiling (subagents' rule: the smallest plan with room).
+   * Where new work goes: `pickForThread` for a main thread; a delegated child passes `pick` (subagents'
+   * rule: soonest reset with room, then smallest plan).
    */
   readonly choose?: (candidates: ReadonlyArray<Candidate>) => Candidate | undefined;
 }
@@ -186,7 +186,7 @@ export function decideThread(open: ThreadIdentity, input: DecideInput): ThreadDe
   const destination =
     (known || gone || full ? picked?.id : undefined) ?? (gone ? TERMINAL_KEY : onCurrent);
   if (destination === onCurrent) {
-    return stay(full ? "full, no other account has room" : "already the roomiest");
+    return stay(full ? "full, no other account has room" : "already the best account");
   }
   // Fork it onto the other account as a new session: each account only ever sees its own ids. T3 never
   // learns the new id; the ledger maps the thread to it.
@@ -200,7 +200,7 @@ export function decideThread(open: ThreadIdentity, input: DecideInput): ThreadDe
       ? `${onCurrent} is gone (removed or signed out)`
       : full
         ? `${onCurrent} full`
-        : `cold, ${destination} has more room`,
+        : `cold, ${destination} is preferred`,
     writes: [
       { type: "record", session: moved, account: destination, forkedAt: now, from: current },
       { type: "current", session: moved, thread: resume },

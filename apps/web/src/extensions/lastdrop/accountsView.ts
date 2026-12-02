@@ -26,8 +26,6 @@ export interface AccountView {
 
 export interface AccountsView {
   readonly updatedAt: number;
-  readonly sessionThreshold: number;
-  readonly weeklyThreshold: number;
   readonly accounts: ReadonlyArray<AccountView>;
   /** No account can take work: Claude threads run on Claude Code's own login (`~/.claude`). */
   readonly terminalLogin: boolean;

@@ -17,7 +17,6 @@ interface Reading {
 }
 
 const readings = new Map<string, Reading>();
-let thresholds = { sessionThreshold: 0.9, weeklyThreshold: 0.9 };
 
 /** The endpoints service's latest reading of the provider's instance. */
 export const setReading = (instanceId: string, reading: Reading | undefined): void => {
@@ -25,13 +24,9 @@ export const setReading = (instanceId: string, reading: Reading | undefined): vo
   else readings.set(instanceId, reading);
 };
 
-export const setThresholds = (next: typeof thresholds): void => {
-  thresholds = next;
-};
-
 /** Until when (epoch ms) the instance's provider is out of room; undefined when it has room or is unknown. */
 export const outUntil = (instanceId: string, now: number): number | undefined =>
-  endpointOutUntil(readings.get(instanceId), thresholds, now);
+  endpointOutUntil(readings.get(instanceId), now);
 
 /**
  * Whether a failed run on `provider` ended at a usage limit: Z.ai's and OpenRouter's own classes first
@@ -53,5 +48,4 @@ export const isUsageLimit = (
 /** Tests start clean. */
 export const reset = (): void => {
   readings.clear();
-  thresholds = { sessionThreshold: 0.9, weeklyThreshold: 0.9 };
 };

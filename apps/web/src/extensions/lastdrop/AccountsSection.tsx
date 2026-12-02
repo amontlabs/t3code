@@ -45,12 +45,8 @@ import { ACCOUNTS_ROUTE, ENDPOINTS_ROUTE, useRoute, useRouteSender } from "./las
 /** Sends one change; resolves to an error message, or undefined once the view is updated. */
 type Change = (change: AccountChange) => Promise<string | undefined>;
 
-function Meter(props: {
-  readonly label: string;
-  readonly used: number | undefined;
-  readonly limit: number;
-}) {
-  const { label, used, limit } = props;
+function Meter(props: { readonly label: string; readonly used: number | undefined }) {
+  const { label, used } = props;
   const width = used === undefined ? 0 : Math.min(Math.max(used, 0), 100);
   return (
     <div className="flex min-w-0 flex-1 flex-col gap-1">
@@ -62,7 +58,7 @@ function Meter(props: {
         <div
           className={cn(
             "h-full rounded-full",
-            used !== undefined && used >= limit * 100 ? "bg-warning" : "bg-primary",
+            used !== undefined && used >= 100 ? "bg-warning" : "bg-primary",
           )}
           style={{ width: `${width}%` }}
         />
@@ -129,14 +125,12 @@ function SignInCode(props: { readonly account: AccountView; readonly change: Cha
 
 function AccountRow(props: {
   readonly account: AccountView;
-  readonly sessionThreshold: number;
-  readonly weeklyThreshold: number;
   readonly first: boolean;
   readonly last: boolean;
   /** Undefined where accounts can't change from here. */
   readonly change: Change | undefined;
 }) {
-  const { account, sessionThreshold, weeklyThreshold, first, last, change } = props;
+  const { account, first, last, change } = props;
   const signIn = signInLabel(account);
   const [renaming, setRenaming] = useState<string | undefined>();
   const [confirmRemove, setConfirmRemove] = useState(false);
@@ -251,8 +245,8 @@ function AccountRow(props: {
         ) : null}
       </div>
       <div className="flex gap-4">
-        <Meter label="5-hour" used={account.session} limit={sessionThreshold} />
-        <Meter label="Weekly" used={account.weekly} limit={weeklyThreshold} />
+        <Meter label="5-hour" used={account.session} />
+        <Meter label="Weekly" used={account.weekly} />
       </div>
       {change !== undefined && account.signInUrl !== undefined ? (
         <SignInCode account={account} change={change} />
@@ -347,12 +341,8 @@ function AddAccount(props: { readonly importable: number | undefined; readonly c
   );
 }
 
-function EndpointRow(props: {
-  readonly endpoint: EndpointView;
-  readonly sessionThreshold: number;
-  readonly weeklyThreshold: number;
-}) {
-  const { endpoint, sessionThreshold, weeklyThreshold } = props;
+function EndpointRow(props: { readonly endpoint: EndpointView }) {
+  const { endpoint } = props;
   const status = endpointStatus(endpoint);
   const meters = endpointMeters(endpoint);
   const notes = [
@@ -379,13 +369,6 @@ function EndpointRow(props: {
               key={w.label}
               label={w.label === "Session" ? "5-hour" : w.label}
               used={w.usedPercent}
-              limit={
-                w.label === "Session"
-                  ? sessionThreshold
-                  : w.label === "Weekly"
-                    ? weeklyThreshold
-                    : 1
-              }
             />
           ))}
         </div>
@@ -429,17 +412,11 @@ export function AccountsSection(props: ExtensionInstanceSectionProps) {
     load.state === "loaded" && !("unavailable" in load.response) ? load.response : undefined,
     changed,
   );
-  const sessionThreshold = view?.sessionThreshold ?? 0.9;
-  const weeklyThreshold = view?.weeklyThreshold ?? 0.9;
   if (own !== undefined) {
     return (
       <SettingsSection title="Usage">
         <ul className="divide-y divide-border text-sm">
-          <EndpointRow
-            endpoint={own}
-            sessionThreshold={sessionThreshold}
-            weeklyThreshold={weeklyThreshold}
-          />
+          <EndpointRow endpoint={own} />
         </ul>
       </SettingsSection>
     );
@@ -467,8 +444,6 @@ export function AccountsSection(props: ExtensionInstanceSectionProps) {
               <AccountRow
                 key={account.key}
                 account={account}
-                sessionThreshold={view.sessionThreshold}
-                weeklyThreshold={view.weeklyThreshold}
                 first={index === 0}
                 last={index === view.accounts.length - 1}
                 change={change}
@@ -478,12 +453,7 @@ export function AccountsSection(props: ExtensionInstanceSectionProps) {
               <AddAccount importable={view.importable} change={change} />
             )}
             {endpoints.map((endpoint) => (
-              <EndpointRow
-                key={endpoint.provider}
-                endpoint={endpoint}
-                sessionThreshold={view.sessionThreshold}
-                weeklyThreshold={view.weeklyThreshold}
-              />
+              <EndpointRow key={endpoint.provider} endpoint={endpoint} />
             ))}
           </ul>
         )}

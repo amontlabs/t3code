@@ -6,7 +6,6 @@
 import {
   type AccountStatus,
   type Candidate,
-  claudeView,
   decideThread,
   hasRoom,
   type LedgerWrite,
@@ -16,6 +15,7 @@ import {
   planSize,
   pool,
   readingFromStatus,
+  resetForModel,
   TERMINAL_KEY,
   type ThreadDecision,
   type ThreadIdentity,
@@ -136,14 +136,11 @@ export class ThreadRouter {
     return status?.signIn === undefined || status.signIn === "ok";
   }
 
-  /** Every account a query could run on now, with its room. */
+  /** Every account a query could run on now, with its room and reset times. */
   async candidates(
     model: string | undefined,
     own?: string,
-  ): Promise<{
-    readonly candidates: ReadonlyArray<Candidate>;
-    readonly ceiling: { readonly sessionThreshold: number; readonly weeklyThreshold: number };
-  }> {
+  ): Promise<{ readonly candidates: ReadonlyArray<Candidate> }> {
     const { paths } = this.options;
     const now = this.now();
     const config = await loadAccounts(paths, now);
@@ -168,18 +165,14 @@ export class ThreadRouter {
         sessionUsed: reading.session,
         weeklyUsed: reading.weekly,
         modelUsed: usedForModel(reading, model),
+        sessionResetsAt: reading.resetsAt?.["Session"],
+        weeklyResetsAt: reading.resetsAt?.["Weekly"],
+        modelResetsAt: resetForModel(reading, model),
         size: planSize(status?.plan),
         isOwn: own !== undefined && own === key,
       });
     }
-    const claude = claudeView(config);
-    return {
-      candidates,
-      ceiling: {
-        sessionThreshold: claude.sessionThreshold,
-        weeklyThreshold: claude.weeklyThreshold,
-      },
-    };
+    return { candidates };
   }
 
   /**
@@ -265,7 +258,7 @@ export class ThreadRouter {
       input.parentThreadId === undefined
         ? undefined
         : store.appThreads[input.parentThreadId]?.account;
-    const { candidates, ceiling } = await this.candidates(input.model, own);
+    const { candidates } = await this.candidates(input.model, own);
     // No account to start a new thread on (no fork account is signed in): it runs on Claude Code's own login. A
     // resumed thread is still decided: it never opens untouched with an id another account has seen.
     if (candidates.length === 0 && input.identity.resume === undefined) {
@@ -313,7 +306,7 @@ export class ThreadRouter {
         isFull: (a) => this.isFull(a),
         troubled: (a) => this.isTroubled(a),
         newSessionId: this.options.newSessionId,
-        choose: input.delegated ? (list) => pick(list, ceiling) : pickForThread,
+        choose: input.delegated ? pick : pickForThread,
       },
     );
     const resumeSessionAt =
@@ -496,11 +489,11 @@ export class ThreadRouter {
     model: string | undefined,
     delegated: boolean,
   ): Promise<{ readonly notice: string; readonly to: string | undefined }> {
-    const { candidates, ceiling } = await this.candidates(model);
+    const { candidates } = await this.candidates(model);
     const others = candidates.filter(
       (c) => c.id !== account && !this.isTroubled(c.id) && !this.isFull(c.id),
     );
-    const next = delegated ? pick(others, ceiling) : pickForThread(others);
+    const next = delegated ? pick(others) : pickForThread(others);
     return { notice: moveNotice({ from: account, to: next?.id, why: "limit" }), to: next?.id };
   }
 }

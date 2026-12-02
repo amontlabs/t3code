@@ -32,6 +32,7 @@ describe("an account's room from its reading", () => {
       signedIn: true,
       sessionUsed: 0,
       weeklyUsed: 70,
+      weeklyResetsAt: seconds(NOW + MIN) * 1000,
     });
     const reached = {
       readAt: NOW - MIN,

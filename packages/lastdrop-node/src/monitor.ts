@@ -6,7 +6,6 @@
  */
 import {
   type AccountStatus,
-  claudeView,
   endsSoon,
   type LimitResets,
   type ResetGrant,
@@ -75,8 +74,6 @@ export interface AccountView {
 
 export interface AccountsView {
   readonly updatedAt: number;
-  readonly sessionThreshold: number;
-  readonly weeklyThreshold: number;
   readonly accounts: ReadonlyArray<AccountView>;
   /** No account can take work (none signed in): Claude threads run on Claude Code's own login (`~/.claude`). */
   readonly terminalLogin: boolean;
@@ -245,11 +242,10 @@ export class AccountsMonitor {
       }
       return { ...all };
     });
-    this.lastView = await this.viewFrom(config, accounts, statuses, now);
+    this.lastView = await this.viewFrom(accounts, statuses, now);
   }
 
   private async viewFrom(
-    config: Awaited<ReturnType<typeof loadAccounts>>,
     accounts: ReturnType<typeof pool>,
     statuses: Record<string, AccountStatus>,
     now: number,
@@ -304,12 +300,9 @@ export class AccountsMonitor {
         }) as AccountView,
       );
     }
-    const claude = claudeView(config);
-    const badges = routingBadges(readings, claude);
+    const badges = routingBadges(readings);
     return {
       updatedAt: now,
-      sessionThreshold: claude.sessionThreshold,
-      weeklyThreshold: claude.weeklyThreshold,
       terminalLogin: !readings.some((r) => r.reading.usable),
       accounts: views.map((view) =>
         badges[view.key] ? { ...view, nextFor: badges[view.key] } : view,

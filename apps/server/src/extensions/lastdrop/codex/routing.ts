@@ -127,19 +127,30 @@ export function codexRoom(
           w.resetsAt !== undefined && Date.parse(w.resetsAt) <= now ? 0 : w.usedPercent,
         ),
     );
+  const resetAt = (kinds: ReadonlyArray<string>) => {
+    const times = limits.windows
+      .filter((w) => kinds.includes(w.kind) && w.resetsAt !== undefined)
+      .map((w) => Date.parse(w.resetsAt!))
+      .filter((ms) => Number.isFinite(ms) && ms > now);
+    return times.length === 0 ? undefined : Math.min(...times);
+  };
+  const sessionResetsAt = resetAt(["session"]);
+  const weeklyResetsAt = resetAt(["weekly", "monthly"]);
   const reached = record.limits?.rateLimitReachedType;
-  const resetAt = codexUsageLimitResetAt(record.limits);
+  const reset = codexUsageLimitResetAt(record.limits);
   const fullUntil =
     reached === undefined || reached === null
       ? undefined
-      : resetAt === null
+      : reset === null
         ? record.readAt + FULL_WITHOUT_RESET_MS
-        : Date.parse(resetAt);
+        : Date.parse(reset);
   return {
     key,
     signedIn,
     sessionUsed: used(["session"]),
     weeklyUsed: used(["weekly", "monthly"]),
+    ...(sessionResetsAt === undefined ? {} : { sessionResetsAt }),
+    ...(weeklyResetsAt === undefined ? {} : { weeklyResetsAt }),
     ...(fullUntil === undefined ? {} : { fullUntil }),
   };
 }

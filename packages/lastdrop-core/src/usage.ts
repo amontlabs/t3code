@@ -68,6 +68,8 @@ export interface Reading {
   readonly session: number | undefined;
   readonly weekly: number | undefined;
   readonly models: Readonly<Record<string, number>>;
+  /** Future reset times (epoch ms), by window name ("Session", "Weekly", "Fable"). */
+  readonly resetsAt?: Readonly<Record<string, number>> | undefined;
   /** False when only signing in again would let it run anything. */
   readonly usable: boolean;
 }
@@ -99,6 +101,17 @@ export function usedForModel(reading: Reading, model: string | undefined): numbe
   return undefined;
 }
 
+/** When the weekly limit scoped to `model` resets (epoch ms), if the account has one. */
+export function resetForModel(reading: Reading, model: string | undefined): number | undefined {
+  const m = model?.toLowerCase();
+  if (!m || !reading.resetsAt) return undefined;
+  for (const name of Object.keys(reading.models)) {
+    const word = name.toLowerCase().split(" ")[0] ?? "";
+    if (word && m.includes(word)) return reading.resetsAt[name];
+  }
+  return undefined;
+}
+
 /** "Fable Weekly" → "Fable". */
 export const modelName = (label: string): string => label.slice(0, -" Weekly".length);
 
@@ -116,10 +129,12 @@ export function readingFromWindows(windows: ReadonlyArray<UsageWindow>): Reading
     if (isModelRow(w.label) && w.usedPercent !== undefined)
       models[modelName(w.label)] = w.usedPercent;
   }
+  const resets = resetsFromWindows(windows);
   return {
     session: used("Session") ?? (weekly === undefined ? undefined : 0),
     weekly,
     models,
+    ...(Object.keys(resets).length === 0 ? {} : { resetsAt: resets }),
     usable: true,
   };
 }
@@ -154,11 +169,14 @@ export function readingFromStatus(
   let session: number | undefined;
   let weekly: number | undefined;
   const models: Record<string, number> = {};
+  const resetsAt: Record<string, number> = {};
   if (status && now - status.at < READING_VALID_MS) {
     const projected = (name: string, used: number | undefined) => {
       if (used === undefined) return undefined;
       const reset = status.resetsAt?.[name];
-      return reset !== undefined && reset <= now ? 0 : used;
+      if (reset !== undefined && reset <= now) return 0;
+      if (reset !== undefined && Number.isFinite(reset)) resetsAt[name] = reset;
+      return used;
     };
     weekly = projected("Weekly", status.weekly);
     // Older entries have no models; a session left out next to a read week is a plan without one.
@@ -172,7 +190,13 @@ export function readingFromStatus(
     session = 100;
     weekly = 100;
   }
-  return { session, weekly, models, usable };
+  return {
+    session,
+    weekly,
+    models,
+    ...(Object.keys(resetsAt).length === 0 ? {} : { resetsAt }),
+    usable,
+  };
 }
 
 // MARK: Shared backoff
@@ -217,21 +241,17 @@ export function clearBlock(status: AccountStatus): AccountStatus {
 }
 
 /**
- * The agents pool's room on an account (percent points under the thresholds), or undefined when it has none
+ * The agents pool's room on an account (percent points left under 100%), or undefined when it has none
  * or its reading is too old. An account that can't be read right now (rate limited) keeps its last reading
  * longer.
  */
-export function poolRoom(
-  status: AccountStatus | undefined,
-  thresholds: { readonly sessionThreshold: number; readonly weeklyThreshold: number },
-  now: number,
-): number | undefined {
+export function poolRoom(status: AccountStatus | undefined, now: number): number | undefined {
   if (!status) return undefined;
   const blocked = status.blockedUntil !== undefined && status.blockedUntil > now;
   if (now - status.at >= (blocked ? READING_VALID_MS : POOL_READING_VALID_MS)) return undefined;
   const rooms = [
-    status.session === undefined ? undefined : thresholds.sessionThreshold * 100 - status.session,
-    status.weekly === undefined ? undefined : thresholds.weeklyThreshold * 100 - status.weekly,
+    status.session === undefined ? undefined : 100 - status.session,
+    status.weekly === undefined ? undefined : 100 - status.weekly,
   ].filter((r): r is number => r !== undefined);
   if (rooms.length === 0) return undefined;
   const room = Math.min(...rooms);
@@ -387,11 +407,7 @@ export function currentWindows(
  */
 export function windowsFromStatus(status: AccountStatus | undefined, now: number): UsageWindow[] {
   if (status === undefined) return [];
-  const row = (
-    label: string,
-    used: number | undefined,
-    reset: number | undefined,
-  ): UsageWindow[] =>
+  const row = (label: string, used: number | undefined, reset: number | undefined): UsageWindow[] =>
     used === undefined || !Number.isFinite(used)
       ? []
       : [

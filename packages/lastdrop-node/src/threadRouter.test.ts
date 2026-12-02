@@ -213,7 +213,7 @@ describe("the thread router", () => {
     );
   });
 
-  it("delegated children pick with the subagents' rule: the smallest plan with room", async () => {
+  it("delegated children pick with the subagents' rule: the smallest plan with room on a tie", async () => {
     const child = await route(
       { sessionId: "child" },
       { threadId: "child-1", delegated: true, parentThreadId: "thread-1" },
@@ -221,6 +221,44 @@ describe("the thread router", () => {
     expect(child.decision?.account).toBe("Pro");
     const main = await route({ sessionId: "main-thread" }, { threadId: "thread-2" });
     expect(main.decision?.account).toBe("Ultra");
+  });
+
+  it("prioritizes the account with the closer reset until 100%, and ignores already-passed resets", async () => {
+    const day = 24 * 60 * MIN;
+    statuses = {
+      Pro: {
+        session: 0,
+        weekly: 93,
+        models: { Fable: 97 },
+        at,
+        plan: "Max 5x",
+        resetsAt: { Weekly: at + day, Fable: at + day },
+      },
+      Ultra: {
+        session: 0,
+        weekly: 6,
+        models: { Fable: 7 },
+        at,
+        plan: "Ultra",
+        resetsAt: { Weekly: at + 7 * day, Fable: at + 7 * day },
+      },
+    };
+    expect(
+      (await route({ sessionId: "f1" }, { model: "claude-fable-5-2" })).decision?.account,
+    ).toBe("Pro");
+    expect(
+      (await route({ sessionId: "f2" }, { model: "claude-fable-5-2", delegated: true })).decision
+        ?.account,
+    ).toBe("Pro");
+    // Once Pro's reset has passed (before the next poll), its stale reset is dropped and Ultra's closer reset wins.
+    at += day + MIN;
+    statuses = {
+      Pro: { ...statuses["Pro"]!, at: at - 5 * MIN },
+      Ultra: { ...statuses["Ultra"]!, at: at - 5 * MIN },
+    };
+    expect(
+      (await route({ sessionId: "f3" }, { model: "claude-fable-5-2" })).decision?.account,
+    ).toBe("Ultra");
   });
 
   it("an account whose retries were spent is left alone for a while", async () => {

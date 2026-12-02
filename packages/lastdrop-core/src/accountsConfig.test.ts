@@ -4,7 +4,6 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   type AccountsConfig,
   type ProviderId,
-  DEFAULT_THRESHOLD,
   PROVIDERS,
   accountId,
   add,
@@ -102,32 +101,27 @@ describe("accounts", () => {
     ]);
   });
 
-  it("normalize drops duplicates and restores main", () => {
+  it("normalize drops duplicates, restores main, and ignores legacy thresholds", () => {
     const json = `{"accounts":[{"provider":"codex","key":"a","addedAt":1},{"provider":"codex","key":"a","addedAt":2}],"weeklyThreshold":0.5}`;
     const config = decodeAccountsConfig(json, now)!;
     expect(keys(config, "codex")).toEqual(["main", "a"]);
     expect(pool(config, "codex")[1]!.addedAt).toBe(1000);
-    expect(config.weeklyThreshold).toBe(0.5);
-    expect(config.sessionThreshold).toBe(DEFAULT_THRESHOLD);
     expect(keys(config, "zai")).toEqual(["main"]);
   });
 
   const legacyJSON = `{"accounts":[{"id":"Pro","addedAt":100},{"id":"Team","addedAt":200}],"order":["Pro","main","Team"],
      "sessionThreshold":0.75,"weeklyThreshold":0.95}`;
 
-  it("migrating the old Claude list keeps its order and thresholds", () => {
+  it("migrating the old Claude list keeps its order", () => {
     const old = decodeClaudeAccountsConfig(legacyJSON, now)!;
     const config = migrateClaudeAccounts(old);
     expect(keys(config, "claude")).toEqual(["Pro", "main", "Team"]);
     expect(pool(config, "claude")[0]!.addedAt).toBe(100_000);
-    expect(config.sessionThreshold).toBe(0.75);
-    expect(config.weeklyThreshold).toBe(0.95);
     for (const p of PROVIDERS) if (p !== "claude") expect(keys(config, p)).toEqual(["main"]);
     // The runners' view of it is the old list.
     const claude = claudeView(config);
     expect(claude.order).toEqual(old.order);
     expect(claude.accounts).toEqual(old.accounts);
-    expect(claude.sessionThreshold).toBe(0.75);
   });
 
   it("load migrates until saved, then reads its own file", () => {
@@ -146,11 +140,9 @@ describe("accounts", () => {
       ...claude,
       accounts: [...claude.accounts, { id: "Pro", addedAt: now }],
       order: ["Pro", "main"],
-      weeklyThreshold: 0.5,
     });
     expect(keys(config, "claude")).toEqual(["Pro", "main"]);
     expect(keys(config, "codex")).toEqual(["main", "work"]);
-    expect(config.weeklyThreshold).toBe(0.5);
     expect(config.accounts[0]!.provider).toBe("claude"); // the Claude pool keeps its place
   });
 
@@ -196,8 +188,6 @@ describe("Claude accounts", () => {
     let c = normalizeClaude({
       accounts: [{ id: "Pro", addedAt: now }],
       order: ["gone", "main", "main"],
-      sessionThreshold: 0.9,
-      weeklyThreshold: 0.9,
     });
     expect(c.order).toEqual(["main", "Pro"]);
     c = normalizeClaude({ ...c, order: ["Pro"] });
@@ -210,6 +200,6 @@ describe("Claude accounts", () => {
       `{"order":["main"],"newSessionThreshold":0.85}`,
       now,
     )!;
-    expect(config.sessionThreshold).toBe(DEFAULT_THRESHOLD);
+    expect(config.order).toEqual(["main"]);
   });
 });

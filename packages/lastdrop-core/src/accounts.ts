@@ -1,10 +1,10 @@
 /**
- * Which Claude account a subagent or a T3 thread runs on, from one pool, by room. Subagents take the smallest
- * plan under the ceiling (thresholds are the only limit); threads take the most room in Pro-sized windows.
- * Port of headroom's `SubagentAccounts`; rules in docs/claude-accounts.md ("Best account for a thread").
+ * Which Claude account a subagent or a T3 thread runs on, from one pool: exhaust any account with room
+ * (< 100%), prioritizing the soonest reset, then the smallest plan for subagents or the most room in
+ * Pro-sized windows for threads.
  */
 import { PRO_SIZE, type PlanSize, planSize } from "./planSize.ts";
-import { type Reading, usedForModel } from "./usage.ts";
+import { type Reading, resetForModel, usedForModel } from "./usage.ts";
 
 export interface Candidate {
   /** The account's id ("main", "claude-2"). */
@@ -16,36 +16,53 @@ export interface Candidate {
   readonly weeklyUsed: number | undefined;
   /** The weekly limit scoped to the run's model ("Fable Weekly"), when the account has one. */
   readonly modelUsed?: number | undefined;
+  /** When the 5-hour window resets (epoch ms); undefined when unknown, passed, or absent (Ultra). */
+  readonly sessionResetsAt?: number | undefined;
+  /** When the weekly window resets (epoch ms); undefined when unknown or passed. */
+  readonly weeklyResetsAt?: number | undefined;
+  /** When the run's model-scoped weekly window resets (epoch ms); undefined when none. */
+  readonly modelResetsAt?: number | undefined;
   /** The calling session runs on it: among unknown accounts, it is tried last. */
   readonly isOwn?: boolean | undefined;
   /** Pro when left out. */
   readonly size?: PlanSize | undefined;
 }
 
-/** Fractions, 0...1: an account takes a subagent only while below both. */
-export interface Ceiling {
-  readonly sessionThreshold: number;
-  readonly weeklyThreshold: number;
-}
-
 const sizeOf = (c: Candidate): PlanSize => c.size ?? PRO_SIZE;
 
+/** Minute bucketing collapses sub-second `resets_at` jitter from Anthropic's API into one reset time. */
+const RESET_BUCKET_MS = 60_000;
+
+const resetBucket = (ms: number | undefined): number =>
+  ms === undefined || !Number.isFinite(ms) ? Infinity : Math.round(ms / RESET_BUCKET_MS);
+
+const weeklyResetBucket = (c: Candidate): number =>
+  Math.min(resetBucket(c.weeklyResetsAt), resetBucket(c.modelResetsAt));
+
+const sessionResetBucket = (c: Candidate): number => resetBucket(c.sessionResetsAt);
+
+/** Negative when `a` resets sooner than `b` (weekly/model reset first, then 5-hour session reset). */
+function compareReset(a: Candidate, b: Candidate): number {
+  const weeklyA = weeklyResetBucket(a);
+  const weeklyB = weeklyResetBucket(b);
+  if (weeklyA !== weeklyB) return weeklyA < weeklyB ? -1 : 1;
+  const sessionA = sessionResetBucket(a);
+  const sessionB = sessionResetBucket(b);
+  if (sessionA !== sessionB) return sessionA < sessionB ? -1 : 1;
+  return 0;
+}
+
 /**
- * The subagent's account: the smallest plan under the ceiling, and among equal plans the one with the most
- * room under it. When no account is known to be under it, one whose usage is unknown (another than the
- * session's own first) is tried: it refuses quickly if it's full, while one known to be full surely fails.
+ * The subagent's account: any account with room (< 100%), preferring the soonest reset, then the smallest
+ * plan, then the most room left. When no account is known to have room, one whose usage is unknown (another
+ * than the session's own first) is tried: it refuses quickly if it's full, while one known to be full surely
+ * fails.
  */
-export function pick<C extends Candidate>(
-  candidates: ReadonlyArray<C>,
-  ceiling: Ceiling,
-): C | undefined {
+export function pick<C extends Candidate>(candidates: ReadonlyArray<C>): C | undefined {
   const room = (c: Candidate): number | undefined => {
     if (c.sessionUsed === undefined || c.weeklyUsed === undefined) return undefined;
-    let r = Math.min(
-      ceiling.sessionThreshold * 100 - c.sessionUsed,
-      ceiling.weeklyThreshold * 100 - c.weeklyUsed,
-    );
-    if (c.modelUsed !== undefined) r = Math.min(r, ceiling.weeklyThreshold * 100 - c.modelUsed);
+    let r = Math.min(100 - c.sessionUsed, 100 - c.weeklyUsed);
+    if (c.modelUsed !== undefined) r = Math.min(r, 100 - c.modelUsed);
     return r > 0 ? r : undefined;
   };
   let best: { candidate: C; room: number } | undefined;
@@ -57,6 +74,12 @@ export function pick<C extends Candidate>(
       continue;
     }
     // Ties keep the earlier one in the order.
+    const reset = compareReset(c, best.candidate);
+    if (reset < 0) {
+      best = { candidate: c, room: r };
+      continue;
+    }
+    if (reset > 0) continue;
     const size = sizeOf(c).session;
     const bestSize = sizeOf(best.candidate).session;
     if (size < bestSize || (size === bestSize && r > best.room)) best = { candidate: c, room: r };
@@ -69,11 +92,6 @@ export function unknown<C extends Candidate>(candidates: ReadonlyArray<C>): C | 
   const list = candidates.filter((c) => c.sessionUsed === undefined || c.weeklyUsed === undefined);
   return list.find((c) => !c.isOwn) ?? list[0];
 }
-
-/** A thread starts on an account only while it has used less than this much of its 5-hour window (percent)... */
-export const THREAD_SESSION_FLOOR = 80;
-/** ...and of its week. */
-export const THREAD_WEEKLY_FLOOR = 95;
 
 /**
  * Room in Pro-sized windows: what's left of the 5-hour window and of the week, times the plan's size,
@@ -88,35 +106,29 @@ export function threadRoom(c: Candidate): number | undefined {
 }
 
 /**
- * The account a T3 Code thread starts on, or moves to when moving costs nothing: the most room among the
- * accounts below both floors; if none is, the most room among those not at a limit; if none is, one whose
- * usage is unknown. Undefined when every account is at a limit.
+ * The account a T3 Code thread starts on, or moves to when moving costs nothing: any account with room
+ * (< 100%), preferring the soonest reset, then the most room in Pro-sized windows. If none is known to have
+ * room, one whose usage is unknown. Undefined when every account is at a limit.
  */
 export function pickForThread<C extends Candidate>(candidates: ReadonlyArray<C>): C | undefined {
-  const best = (list: ReadonlyArray<C>): C | undefined => {
-    let found: { candidate: C; room: number } | undefined;
-    for (const c of list) {
-      const r = threadRoom(c);
-      if (r === undefined || r <= 0) continue;
-      if (!found || r > found.room) found = { candidate: c, room: r };
+  let found: { candidate: C; room: number } | undefined;
+  for (const c of candidates) {
+    const r = threadRoom(c);
+    if (r === undefined || r <= 0) continue;
+    if (!found) {
+      found = { candidate: c, room: r };
+      continue;
     }
-    return found?.candidate;
-  };
-  const roomy = candidates.filter(
-    (c) =>
-      c.sessionUsed !== undefined &&
-      c.weeklyUsed !== undefined &&
-      c.sessionUsed < THREAD_SESSION_FLOOR &&
-      c.weeklyUsed < THREAD_WEEKLY_FLOOR &&
-      (c.modelUsed ?? 0) < THREAD_WEEKLY_FLOOR,
-  );
-  return best(roomy) ?? best(candidates.filter(hasRoom)) ?? unknown(candidates);
+    const reset = compareReset(c, found.candidate);
+    if (reset < 0 || (reset === 0 && r > found.room)) found = { candidate: c, room: r };
+  }
+  return found?.candidate ?? unknown(candidates);
 }
 
 /**
  * Where new work goes now, as badges per account id: "Threads" (a new T3 thread), "Subagents" (a delegated
- * Claude run), and each model with its own weekly limit ("Fable": a subagent on that model). Port of headroom's
- * `AppModel.routingBadges`. Accounts that can't run (`usable` false) take nothing.
+ * Claude run), and each model with its own weekly limit ("Fable": a subagent on that model). Accounts that
+ * can't run (`usable` false) take nothing.
  */
 export function routingBadges(
   accounts: ReadonlyArray<{
@@ -124,7 +136,6 @@ export function routingBadges(
     readonly reading: Reading;
     readonly plan?: string | undefined;
   }>,
-  ceiling: Ceiling,
 ): Readonly<Record<string, ReadonlyArray<string>>> {
   const usable = accounts.filter((a) => a.reading.usable);
   const candidates = (model: string | undefined): Candidate[] =>
@@ -134,6 +145,9 @@ export function routingBadges(
       sessionUsed: a.reading.session,
       weeklyUsed: a.reading.weekly,
       modelUsed: usedForModel(a.reading, model),
+      sessionResetsAt: a.reading.resetsAt?.["Session"],
+      weeklyResetsAt: a.reading.resetsAt?.["Weekly"],
+      modelResetsAt: resetForModel(a.reading, model),
       size: planSize(a.plan),
     }));
   const badges: Record<string, string[]> = {};
@@ -141,10 +155,10 @@ export function routingBadges(
     if (id !== undefined) (badges[id] ??= []).push(badge);
   };
   mark(pickForThread(candidates(undefined))?.id, "Threads");
-  mark(pick(candidates(undefined), ceiling)?.id, "Subagents");
+  mark(pick(candidates(undefined))?.id, "Subagents");
   const models = new Set(usable.flatMap((a) => Object.keys(a.reading.models)));
   for (const model of [...models].toSorted()) {
-    mark(pick(candidates(model.toLowerCase()), ceiling)?.id, model);
+    mark(pick(candidates(model.toLowerCase()))?.id, model);
   }
   return badges;
 }

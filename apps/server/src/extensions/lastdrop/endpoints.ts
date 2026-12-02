@@ -33,7 +33,6 @@ import {
   type EndpointState,
   fileLogger,
   lastdropPaths,
-  loadAccounts,
   nodeFetch,
   prepareEndpointProfile,
 } from "@t3tools/lastdrop-node";
@@ -375,12 +374,6 @@ export const layer = Layer.effect(
 
     const pass = Effect.gen(function* () {
       const states = yield* io(() => monitor.refresh());
-      const started = yield* Clock.currentTimeMillis;
-      const accounts = yield* io(() => loadAccounts(paths, started));
-      EndpointRoom.setThresholds({
-        sessionThreshold: accounts.sessionThreshold,
-        weeklyThreshold: accounts.weeklyThreshold,
-      });
       const catalog = readCatalogFile(catalogFile);
       if (catalog.state === "ok") lastFacts = catalogFacts(catalog.json);
       else if (catalog.state === "missing") lastFacts = catalogFacts(undefined);

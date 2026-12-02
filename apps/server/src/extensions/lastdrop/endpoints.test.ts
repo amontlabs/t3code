@@ -473,7 +473,7 @@ describe("room from usage", () => {
     model: "glm-5.3-flash",
   };
 
-  it.effect("skips an entry whose provider is over its threshold, until the window resets", () =>
+  it.effect("skips an entry whose provider is at 100%, until the window resets", () =>
     Effect.gen(function* () {
       EndpointRoom.reset();
       const room = makeRoom(() => now, undefined, {
@@ -487,10 +487,14 @@ describe("room from usage", () => {
         at: now - 60_000,
         windows: [{ label: "Session", usedPercent: 92, resetsAt: reset }],
       });
-      assert.equal(yield* room.out(step), until(reset));
-      EndpointRoom.setThresholds({ sessionThreshold: 0.95, weeklyThreshold: 0.95 });
       assert.isUndefined(yield* room.out(step));
+      EndpointRoom.setReading(ZAI, {
+        at: now - 60_000,
+        windows: [{ label: "Session", usedPercent: 100, resetsAt: reset }],
+      });
+      assert.equal(yield* room.out(step), until(reset));
       // A mark from a run at a limit still counts.
+      EndpointRoom.setReading(ZAI, undefined);
       yield* room.markOut(step, markEnd);
       assert.equal(yield* room.out(step), until(now + 600_000));
       EndpointRoom.reset();

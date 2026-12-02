@@ -32,7 +32,6 @@ import {
 
 const now = Date.UTC(2026, 10, 14, 12, 0, 0);
 const minutes = (n: number) => n * 60_000;
-const thresholds = { sessionThreshold: 0.9, weeklyThreshold: 0.9 };
 
 describe("endpoint environment", () => {
   it("scrubs credentials and pins every model role", () => {
@@ -336,19 +335,27 @@ describe("Z.ai usage", () => {
 });
 
 describe("endpoint room", () => {
-  it("is out at a threshold until the row resets, and for credits used up", () => {
+  it("is out at 100% until the row resets, and for credits used up", () => {
     const reset = now + minutes(90);
+    // Below 100% still has room (no threshold).
     expect(
       endpointOutUntil(
         { at: now - minutes(1), windows: [{ label: "Session", usedPercent: 95, resetsAt: reset }] },
-        thresholds,
+        now,
+      ),
+    ).toBeUndefined();
+    expect(
+      endpointOutUntil(
+        {
+          at: now - minutes(1),
+          windows: [{ label: "Session", usedPercent: 100, resetsAt: reset }],
+        },
         now,
       ),
     ).toBe(reset);
     expect(
       endpointOutUntil(
         { at: now - minutes(1), windows: [{ label: "Credits", usedPercent: 100 }] },
-        thresholds,
         now,
       ),
     ).toBe(now - minutes(1) + minutes(30));
@@ -361,7 +368,6 @@ describe("endpoint room", () => {
             { label: "Web Searches", usedPercent: 100 },
           ],
         },
-        thresholds,
         now,
       ),
     ).toBeUndefined();
@@ -374,7 +380,6 @@ describe("endpoint room", () => {
           at: now - minutes(5),
           windows: [{ label: "Session", usedPercent: 100, resetsAt: now - minutes(1) }],
         },
-        thresholds,
         now,
       ),
     ).toBeUndefined();
@@ -384,21 +389,19 @@ describe("endpoint room", () => {
           at: now - minutes(5),
           windows: [
             { label: "Session", usedPercent: 100, resetsAt: now - minutes(1) },
-            { label: "Weekly", usedPercent: 95, resetsAt: now + minutes(60) },
+            { label: "Weekly", usedPercent: 100, resetsAt: now + minutes(60) },
           ],
         },
-        thresholds,
         now,
       ),
     ).toBe(now + minutes(60));
   });
 
   it("never stops an agent on an old or missing reading", () => {
-    expect(endpointOutUntil(undefined, thresholds, now)).toBeUndefined();
+    expect(endpointOutUntil(undefined, now)).toBeUndefined();
     expect(
       endpointOutUntil(
         { at: now - minutes(31), windows: [{ label: "Weekly", usedPercent: 100 }] },
-        thresholds,
         now,
       ),
     ).toBeUndefined();

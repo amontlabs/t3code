@@ -108,6 +108,10 @@ export interface CodexRoom {
   readonly sessionUsed?: number | undefined;
   /** Percent of the longest window (weekly, or monthly on Free) used; undefined when unknown. */
   readonly weeklyUsed?: number | undefined;
+  /** Epoch ms when the 5-hour window resets; undefined when unknown or passed. */
+  readonly sessionResetsAt?: number | undefined;
+  /** Epoch ms when the weekly (or monthly) window resets; undefined when unknown or passed. */
+  readonly weeklyResetsAt?: number | undefined;
   /** Epoch ms: Codex reported a usage limit until then. */
   readonly fullUntil?: number | undefined;
 }
@@ -119,6 +123,8 @@ const candidateOf = (room: CodexRoom, now: number): Candidate => {
     name: room.key,
     sessionUsed: marked ? 100 : room.sessionUsed,
     weeklyUsed: marked ? 100 : room.weeklyUsed,
+    sessionResetsAt: room.sessionResetsAt,
+    weeklyResetsAt: room.weeklyResetsAt,
   };
 };
 

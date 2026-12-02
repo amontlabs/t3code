@@ -64,10 +64,19 @@ describe("choosing a Codex account", () => {
     ).toBeUndefined();
   });
 
-  it("a new thread takes the most room across the 5-hour and weekly windows", () => {
+  it("a new thread prefers a closer reset, then the most room across the 5-hour and weekly windows", () => {
     expect(chooseCodexAccount({ rooms: [room("a", 10, 90), room("b", 50, 20)], now: NOW })).toEqual(
       { key: "b", why: "room" },
     );
+    expect(
+      chooseCodexAccount({
+        rooms: [
+          room("a", 10, 93, { weeklyResetsAt: NOW + 60_000 * 60 }),
+          room("b", 0, 5, { weeklyResetsAt: NOW + 60_000 * 60 * 24 * 6 }),
+        ],
+        now: NOW,
+      }),
+    ).toEqual({ key: "a", why: "room" });
     // Signed-out accounts never take work, however empty.
     expect(
       chooseCodexAccount({

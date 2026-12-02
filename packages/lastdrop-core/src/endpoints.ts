@@ -616,13 +616,13 @@ export function openRouterModels(root: unknown): ReadonlyArray<EndpointModel> {
 // MARK: Room
 
 /**
- * Until when the provider has no room for agents (epoch ms), from its last reading: a Session or Weekly row at
- * or over its threshold (until that row resets; a row past its reset counts as unused), or credits used up. Undefined when it has room, or when the
- * reading is too old to say (unknown usage never stops an agent; the endpoint answers at its limit).
+ * Until when the provider has no room for agents (epoch ms), from its last reading: a Session, Weekly or
+ * Credits row at 100% (until that row resets; a row past its reset counts as unused). Undefined when it has
+ * room, or when the reading is too old to say (unknown usage never stops an agent; the endpoint answers at
+ * its limit).
  */
 export function endpointOutUntil(
   reading: { readonly windows: ReadonlyArray<EndpointWindow>; readonly at: number } | undefined,
-  thresholds: { readonly sessionThreshold: number; readonly weeklyThreshold: number },
   now: number,
 ): number | undefined {
   if (reading === undefined || now - reading.at >= POOL_READING_VALID_MS) return undefined;
@@ -630,15 +630,8 @@ export function endpointOutUntil(
   let until: number | undefined;
   for (const w of reading.windows) {
     if (w.usedPercent === undefined) continue;
-    const limit =
-      w.label === "Session"
-        ? thresholds.sessionThreshold * 100
-        : w.label === "Weekly"
-          ? thresholds.weeklyThreshold * 100
-          : w.label === "Credits"
-            ? 100
-            : undefined;
-    if (limit === undefined || w.usedPercent < limit) continue;
+    if (w.label !== "Session" && w.label !== "Weekly" && w.label !== "Credits") continue;
+    if (w.usedPercent < 100) continue;
     // Past its reset the window is unused again, as Claude's readings project it.
     if (w.resetsAt !== undefined && w.resetsAt <= now) continue;
     const end = w.resetsAt ?? fallback;

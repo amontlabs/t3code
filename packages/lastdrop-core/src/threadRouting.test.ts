@@ -93,7 +93,7 @@ describe("new threads", () => {
   });
 
   it("a delegated child picks with the subagents' rule", () => {
-    // pick: the smallest plan with room under the ceiling; pickForThread would take the roomiest (B).
+    // On a reset tie, pick takes the smallest plan with room; pickForThread takes the roomiest (B).
     const candidates: Candidate[] = [
       { ...candidate("A", 10, 10), size: { session: 1, weekly: 1 } },
       { ...candidate("B", 0, 0), size: { session: 20, weekly: 10 } },
@@ -106,7 +106,7 @@ describe("new threads", () => {
         transcript: COLD,
         now,
         newSessionId: () => "n",
-        choose: (list) => pick(list, { sessionThreshold: 0.9, weeklyThreshold: 0.9 }),
+        choose: pick,
       },
     );
     expect(d.account).toBe("A");

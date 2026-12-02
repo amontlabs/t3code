@@ -76,8 +76,10 @@ function ProviderLogo({
 }
 
 const NEXT_HELP: Readonly<Record<string, string>> = {
-  Threads: "New Claude threads start on this account: it has the most room, counted in plan sizes.",
-  Subagents: "New Claude subagents run here: the smallest plan with room under lastdrop's ceiling.",
+  Threads:
+    "New Claude threads start on this account: the soonest reset with room left, or the most room on a tie.",
+  Subagents:
+    "New Claude subagents run here: the soonest reset with room left, or the smallest plan on a tie.",
 };
 
 /** Hovering `children` shows `tip`; without a tip, just `children`. */
@@ -98,7 +100,8 @@ function Tip({
 }
 
 const nextHelp = (badge: string) =>
-  NEXT_HELP[badge] ?? `New ${badge} subagents run here: the smallest plan with ${badge} room left.`;
+  NEXT_HELP[badge] ??
+  `New ${badge} subagents run here: the soonest reset with ${badge} room left, or the smallest plan on a tie.`;
 
 function Bar({ meter, className }: { readonly meter: LimitMeter; readonly className: string }) {
   const left = meter.leftPercent;

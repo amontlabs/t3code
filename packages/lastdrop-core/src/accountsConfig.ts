@@ -1,7 +1,7 @@
 /**
- * lastdrop's account list: each provider's pool in priority order and the thresholds work picks by (headroom's
- * `AccountsConfig`, `ClaudeAccountsConfig`). The format is the standalone app's `accounts.json` (dates in
- * seconds), so both apps share one list. File I/O is `@t3tools/lastdrop-node`'s.
+ * lastdrop's account list: each provider's pool in priority order (headroom's `AccountsConfig`,
+ * `ClaudeAccountsConfig`). Decodes the standalone app's `accounts.json` (dates in seconds), ignoring legacy
+ * threshold fields. File I/O is `@t3tools/lastdrop-node`'s.
  */
 
 export const PROVIDERS = ["claude", "codex", "antigravity", "zai", "openrouter"] as const;
@@ -13,7 +13,6 @@ export const MAIN_KEY = "main";
  * account: never on the list, never read or renewed by lastdrop. A slug can't make it, so no key collides.
  */
 export const TERMINAL_KEY = "@terminal";
-export const DEFAULT_THRESHOLD = 0.9;
 
 /**
  * One sign-in on one provider. Every Claude account keeps its own sign-in, Main included; another provider's
@@ -35,8 +34,6 @@ export interface Account {
 
 export interface AccountsConfig {
   readonly accounts: ReadonlyArray<Account>;
-  readonly sessionThreshold: number;
-  readonly weeklyThreshold: number;
 }
 
 /** Swift's `Date.distantPast`, in epoch ms. */
@@ -62,12 +59,10 @@ export function slug(name: string): string {
     .join("-");
 }
 
-/** Every provider's main account but Claude's, and the default thresholds. */
+/** Every provider's main account but Claude's. */
 export const emptyConfig = (): AccountsConfig =>
   normalize({
     accounts: [],
-    sessionThreshold: DEFAULT_THRESHOLD,
-    weeklyThreshold: DEFAULT_THRESHOLD,
   });
 
 /** One provider's accounts, main included, in priority order. */
@@ -178,8 +173,6 @@ export interface ClaudeAccountsConfig {
   readonly accounts: ReadonlyArray<ClaudeAccount>;
   /** Priority order of account ids; always contains "main" exactly once once normalized. */
   readonly order: ReadonlyArray<string>;
-  readonly sessionThreshold: number;
-  readonly weeklyThreshold: number;
 }
 
 /** Keeps `order` consistent with `accounts`: drops unknown ids, appends missing ones, one "main". */
@@ -205,14 +198,12 @@ export function orderedClaude(c: ClaudeAccountsConfig): ReadonlyArray<ClaudeAcco
   });
 }
 
-/** The Claude pool and the thresholds of `all`. */
+/** The Claude pool of `all`. */
 export function claudeView(all: AccountsConfig): ClaudeAccountsConfig {
   const claude = pool(all, "claude");
   return normalizeClaude({
     accounts: claude.filter((a) => !isMain(a)).map((a) => ({ id: a.key, addedAt: a.addedAt })),
     order: claude.map((a) => a.key),
-    sessionThreshold: all.sessionThreshold,
-    weeklyThreshold: all.weeklyThreshold,
   });
 }
 
@@ -240,8 +231,6 @@ export function replaceClaudePool(
   others.splice(Math.min(at, others.length), 0, ...claudePool);
   return normalize({
     accounts: others,
-    sessionThreshold: normalized.sessionThreshold,
-    weeklyThreshold: normalized.weeklyThreshold,
   });
 }
 
@@ -289,8 +278,6 @@ export function decodeAccountsConfig(json: string, now: number): AccountsConfig 
   }
   return normalize({
     accounts,
-    sessionThreshold: num(root["sessionThreshold"]) ?? DEFAULT_THRESHOLD,
-    weeklyThreshold: num(root["weeklyThreshold"]) ?? DEFAULT_THRESHOLD,
   });
 }
 
@@ -318,8 +305,6 @@ export function decodeClaudeAccountsConfig(
   return {
     accounts,
     order,
-    sessionThreshold: num(root["sessionThreshold"]) ?? DEFAULT_THRESHOLD,
-    weeklyThreshold: num(root["weeklyThreshold"]) ?? DEFAULT_THRESHOLD,
   };
 }
 
@@ -340,8 +325,6 @@ export function encodeAccountsConfig(config: AccountsConfig): string {
   return JSON.stringify(
     {
       accounts,
-      sessionThreshold: config.sessionThreshold,
-      weeklyThreshold: config.weeklyThreshold,
     },
     null,
     2,

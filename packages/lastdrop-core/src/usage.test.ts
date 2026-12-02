@@ -104,18 +104,17 @@ describe("usage backoff", () => {
   });
 
   it("the pool keeps a blocked account's reading longer", () => {
-    const thresholds = { sessionThreshold: 0.9, weeklyThreshold: 0.9 };
     const plain: AccountStatus = { session: 26, weekly: 2, at: now - minutes(90) };
     const blocked: AccountStatus = { ...plain, blockedUntil: now + minutes(5) };
-    expect(poolRoom(plain, thresholds, now)).toBeUndefined();
-    expect(poolRoom(blocked, thresholds, now)).toBeDefined();
+    expect(poolRoom(plain, now)).toBeUndefined();
+    expect(poolRoom(blocked, now)).toBeDefined();
   });
 });
 
 // Not in the Swift tests: the rules `SubagentUsage.reading(_:now:)` and `usage(_:)` apply, pinned here because
 // the port has no file or app around them.
 describe("reading a status for routing", () => {
-  it("a window past its reset counts as unused", () => {
+  it("a window past its reset counts as unused and drops its stale reset", () => {
     const status: AccountStatus = {
       session: 95,
       weekly: 60,
@@ -127,6 +126,7 @@ describe("reading a status for routing", () => {
     expect(reading.session).toBe(0);
     expect(reading.weekly).toBe(60);
     expect(reading.models).toEqual({ Fable: 0 });
+    expect(reading.resetsAt).toEqual({ Weekly: now + minutes(60) });
   });
 
   it("a session left out beside a read week is a plan without one", () => {

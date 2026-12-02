@@ -1,9 +1,8 @@
-// Ported from headroom Tests/LastDropTests/SubagentTests.swift, "Choosing an account" (see PORTING.md).
 import { describe, expect, it } from "vite-plus/test";
 
 import { type Candidate, ownAccountUuid, pick, pickForThread, routingBadges } from "./accounts.ts";
 import { planName, planSize } from "./planSize.ts";
-import { readingFromWindows, usedForModel } from "./usage.ts";
+import { readingFromWindows, resetForModel, usedForModel } from "./usage.ts";
 
 const candidate = (
   id: string,
@@ -12,33 +11,113 @@ const candidate = (
   extra: Partial<Candidate> = {},
 ): Candidate => ({ id, name: id, sessionUsed: session, weeklyUsed: weekly, ...extra });
 
-const ceiling = (sessionThreshold: number, weeklyThreshold: number) => ({
-  sessionThreshold,
-  weeklyThreshold,
-});
+const HOUR = 60 * 60_000;
+const DAY = 24 * HOUR;
+const T0 = Date.UTC(2026, 11, 2, 12, 0, 0);
 
 describe("choosing an account", () => {
-  it("picks the account with most room", () => {
-    const picked = pick([candidate("A", 60, 20), candidate("B", 10, 30)], ceiling(0.9, 0.9));
+  it("picks the account with most room when resets tie", () => {
+    const picked = pick([candidate("A", 60, 20), candidate("B", 10, 30)]);
     expect(picked?.id).toBe("B");
   });
 
-  it("skips accounts at or over a threshold", () => {
+  it("exhausts accounts all the way to 100% with no threshold", () => {
+    expect(pick([candidate("A", 100, 10), candidate("B", 10, 100)])).toBeUndefined();
+    expect(pick([candidate("A", 99, 10)])?.id).toBe("A");
+    expect(pick([candidate("A", 10, 99)])?.id).toBe("A");
+    expect(pick([candidate("A", 10, 93, { modelUsed: 97 })])?.id).toBe("A");
+    expect(pick([candidate("A", 10, 93, { modelUsed: 100 })])).toBeUndefined();
+    expect(pickForThread([candidate("A", 99, 99)])?.id).toBe("A");
+    expect(pickForThread([candidate("A", 100, 10), candidate("B", 10, 100)])).toBeUndefined();
+  });
+
+  it("prioritizes the account whose weekly reset is closer for both threads and subagents", () => {
+    const ultra = candidate("main", 0, 6, {
+      modelUsed: 7,
+      weeklyResetsAt: T0 + 7 * DAY,
+      modelResetsAt: T0 + 7 * DAY,
+      size: planSize("Ultra"),
+    });
+    const max = candidate("claude-2", 0, 93, {
+      modelUsed: 97,
+      weeklyResetsAt: T0 + DAY,
+      modelResetsAt: T0 + DAY,
+      size: planSize("Max 5x"),
+    });
+    // Even with only 7% weekly / 3% model left on a smaller plan, closer reset wins until 100%.
+    expect(pickForThread([ultra, max])?.id).toBe("claude-2");
+    expect(pick([ultra, max])?.id).toBe("claude-2");
+    // Once the model hits 100% on claude-2, that model moves to main while other models keep draining claude-2.
+    expect(pickForThread([ultra, { ...max, modelUsed: 100 }])?.id).toBe("main");
+    expect(pick([ultra, { ...max, modelUsed: 100 }])?.id).toBe("main");
+    // A ticking reset beats an unstarted/unknown reset (treated as farthest away).
     expect(
-      pick([candidate("A", 90, 10), candidate("B", 10, 95)], ceiling(0.9, 0.9)),
-    ).toBeUndefined();
-    expect(pick([candidate("A", 89, 10)], ceiling(0.9, 0.9))?.id).toBe("A");
+      pickForThread([
+        candidate("fresh", 0, 0, { size: planSize("Ultra") }),
+        candidate("ticking", 20, 80, { weeklyResetsAt: T0 + 2 * DAY, size: planSize("Pro") }),
+      ])?.id,
+    ).toBe("ticking");
+    // Closer weekly reset still wins even when a larger plan resets sooner than a smaller plan.
+    const soonerUltra = candidate("main", 0, 30, {
+      weeklyResetsAt: T0 + 2 * DAY,
+      size: planSize("Ultra"),
+    });
+    const laterMax = candidate("claude-2", 0, 0, {
+      weeklyResetsAt: T0 + 7 * DAY,
+      size: planSize("Max 5x"),
+    });
+    expect(pick([soonerUltra, laterMax])?.id).toBe("main");
+    expect(pickForThread([soonerUltra, laterMax])?.id).toBe("main");
+  });
+
+  it("uses model weekly reset when earlier, session reset on weekly tie, and ignores sub-minute jitter", () => {
+    // Model-scoped weekly reset earlier than the account's own weekly reset wins for that model.
+    const a = candidate("A", 0, 10, {
+      modelUsed: 50,
+      weeklyResetsAt: T0 + 6 * DAY,
+      modelResetsAt: T0 + DAY,
+    });
+    const b = candidate("B", 0, 10, {
+      modelUsed: 10,
+      weeklyResetsAt: T0 + 3 * DAY,
+      modelResetsAt: T0 + 3 * DAY,
+    });
+    expect(pick([a, b])?.id).toBe("A");
+    expect(pickForThread([a, b])?.id).toBe("A");
+
+    // A 5-hour session reset breaks ties when weekly resets match, but never beats a closer weekly reset.
+    const sameWeekSoonSession = candidate("A", 40, 20, {
+      weeklyResetsAt: T0 + 5 * DAY,
+      sessionResetsAt: T0 + HOUR,
+    });
+    const sameWeekLaterSession = candidate("B", 10, 10, {
+      weeklyResetsAt: T0 + 5 * DAY,
+      sessionResetsAt: T0 + 4 * HOUR,
+    });
+    expect(pickForThread([sameWeekLaterSession, sameWeekSoonSession])?.id).toBe("A");
+    expect(pick([sameWeekLaterSession, sameWeekSoonSession])?.id).toBe("A");
+
+    const laterWeekActiveSession = candidate("A", 20, 10, {
+      weeklyResetsAt: T0 + 6 * DAY,
+      sessionResetsAt: T0 + HOUR,
+    });
+    const soonerWeekIdleSession = candidate("B", 0, 80, {
+      weeklyResetsAt: T0 + DAY,
+    });
+    expect(pickForThread([laterWeekActiveSession, soonerWeekIdleSession])?.id).toBe("B");
+    expect(pick([laterWeekActiveSession, soonerWeekIdleSession])?.id).toBe("B");
+
+    // Sub-second resets_at jitter in the same minute collapses to a tie, falling through to room/plan size.
+    const jitterA = candidate("A", 0, 50, { weeklyResetsAt: T0 + DAY - 57 });
+    const jitterB = candidate("B", 0, 10, { weeklyResetsAt: T0 + DAY + 203 });
+    expect(pickForThread([jitterA, jitterB])?.id).toBe("B");
   });
 
   it("unknown usage is the last resort", () => {
     // A known account with room wins.
-    expect(
-      pick([candidate("A", undefined, 10), candidate("B", 50, 50)], ceiling(0.9, 0.9))?.id,
-    ).toBe("B");
+    expect(pick([candidate("A", undefined, 10), candidate("B", 50, 50)])?.id).toBe("B");
     // None known to have room: the unknown one is tried rather than failing on a full one.
-    expect(
-      pick([candidate("A", undefined, 10), candidate("B", 95, 50)], ceiling(0.9, 0.9))?.id,
-    ).toBe("A");
+    expect(pick([candidate("A", undefined, 10), candidate("B", 100, 50)])?.id).toBe("A");
     expect(pickForThread([candidate("A", undefined, undefined), candidate("B", 100, 50)])?.id).toBe(
       "A",
     );
@@ -48,24 +127,19 @@ describe("choosing an account", () => {
     // A session on Max, out of Fable; Ultra unreadable. The Fable subagent goes to Ultra, not to Max.
     const max = candidate("claude-2", 24, 93, { modelUsed: 100, isOwn: true });
     const ultra = candidate("main", undefined, undefined);
-    expect(pick([ultra, max], ceiling(0.95, 1))?.id).toBe("main");
+    expect(pick([ultra, max])?.id).toBe("main");
     // Unknown accounts other than the session's own come first.
     const ownUnknown = candidate("own", undefined, undefined, { isOwn: true });
-    expect(
-      pick([ownUnknown, candidate("other", undefined, undefined)], ceiling(0.9, 0.9))?.id,
-    ).toBe("other");
+    expect(pick([ownUnknown, candidate("other", undefined, undefined)])?.id).toBe("other");
   });
 
-  // The threshold is a ceiling and nothing else: subagents already running there, or the session being the
-  // account's own, never turn an account under it away. 2026-11-12: a sixth build got "no room" with Ultra at
-  // weekly 35% because five running ones and the session each held back points.
-  it("the ceiling is the only limit", () => {
+  it("an account with room under 100% takes subagents, including the session's own", () => {
     const ultra = candidate("main", 0, 35, { isOwn: true, size: planSize("Ultra") });
     const max5 = candidate("claude-2", 100, 12, { size: planSize("Max 5x") });
-    expect(pick([ultra, max5], ceiling(0.9, 0.9))?.id).toBe("main");
-    expect(pick([candidate("Pro", 89, 25)], ceiling(0.9, 0.95))?.id).toBe("Pro");
-    expect(pick([candidate("Pro", 90, 25)], ceiling(0.9, 0.95))).toBeUndefined();
-    expect(pick([candidate("Pro", 10, 95)], ceiling(0.9, 0.95))).toBeUndefined();
+    expect(pick([ultra, max5])?.id).toBe("main");
+    expect(pick([candidate("Pro", 99, 25)])?.id).toBe("Pro");
+    expect(pick([candidate("Pro", 100, 25)])).toBeUndefined();
+    expect(pick([candidate("Pro", 10, 100)])).toBeUndefined();
   });
 
   it("a plan without a five-hour window has room", () => {
@@ -80,49 +154,69 @@ describe("choosing an account", () => {
       weeklyUsed: reading.weekly,
       size: planSize("Ultra"),
     };
-    expect(pick([ultra], ceiling(0.9, 0.9))?.name).toBe("main");
+    expect(pick([ultra])?.name).toBe("main");
     expect(pickForThread([ultra])?.name).toBe("main");
   });
 
   it("the run's model limit counts", () => {
     const reading = readingFromWindows([
-      { label: "Session", usedPercent: 38 },
-      { label: "Weekly", usedPercent: 80 },
-      { label: "Fable Weekly", usedPercent: 100 },
+      { label: "Session", usedPercent: 38, resetsAt: T0 + HOUR },
+      { label: "Weekly", usedPercent: 80, resetsAt: T0 + 3 * DAY },
+      { label: "Fable Weekly", usedPercent: 100, resetsAt: T0 + 2 * DAY },
     ]);
     expect(usedForModel(reading, "claude-fable-5-2")).toBe(100);
     expect(usedForModel(reading, "fable")).toBe(100);
     expect(usedForModel(reading, "opus")).toBeUndefined();
+    expect(resetForModel(reading, "claude-fable-5-2")).toBe(T0 + 2 * DAY);
+    expect(resetForModel(reading, "opus")).toBeUndefined();
     const max = candidate("Max", 38, 50, { modelUsed: usedForModel(reading, "fable") });
     const ultra = candidate("Ultra", 0, 0);
-    expect(pick([max, ultra], ceiling(0.9, 0.9))?.name).toBe("Ultra");
-    expect(pick([max], ceiling(0.9, 0.9))).toBeUndefined();
+    expect(pick([max, ultra])?.name).toBe("Ultra");
+    expect(pick([max])).toBeUndefined();
   });
 
   it("badges name where threads, subagents and each model's subagents go", () => {
-    const reading = (session: number, weekly: number, models: Record<string, number> = {}) => ({
+    const reading = (
+      session: number,
+      weekly: number,
+      models: Record<string, number> = {},
+      resetsAt?: Record<string, number>,
+    ) => ({
       session,
       weekly,
       models,
+      ...(resetsAt ? { resetsAt } : {}),
       usable: true,
     });
-    // Ultra has the most room in Pro-sized windows (threads); Max 5x is the smallest plan with room
-    // (subagents) but is out of Fable, so Fable subagents go to Ultra.
-    const badges = routingBadges(
-      [
-        { id: "main", plan: "Ultra", reading: reading(0, 50, { Fable: 40 }) },
-        { id: "claude-2", plan: "Max 5x", reading: reading(10, 60, { Fable: 100 }) },
-        { id: "signed-out", reading: { ...reading(0, 0), usable: false } },
-      ],
-      ceiling(0.95, 1),
-    );
-    expect(badges).toEqual({ main: ["Threads", "Fable"], "claude-2": ["Subagents"] });
+    // On a reset tie: Ultra has the most room (threads); Max 5x is the smallest plan (subagents)
+    // but is out of Fable, so Fable subagents go to Ultra.
+    const tied = routingBadges([
+      { id: "main", plan: "Ultra", reading: reading(0, 50, { Fable: 40 }) },
+      { id: "claude-2", plan: "Max 5x", reading: reading(10, 60, { Fable: 100 }) },
+      { id: "signed-out", reading: { ...reading(0, 0), usable: false } },
+    ]);
+    expect(tied).toEqual({ main: ["Threads", "Fable"], "claude-2": ["Subagents"] });
+
+    // With a closer reset: claude-2 at 93% weekly / 97% Fable wins everything until exhausted.
+    const sooner = routingBadges([
+      {
+        id: "main",
+        plan: "Ultra",
+        reading: reading(0, 6, { Fable: 7 }, { Weekly: T0 + 7 * DAY, Fable: T0 + 7 * DAY }),
+      },
+      {
+        id: "claude-2",
+        plan: "Max 5x",
+        reading: reading(0, 93, { Fable: 97 }, { Weekly: T0 + DAY, Fable: T0 + DAY }),
+      },
+    ]);
+    expect(sooner).toEqual({ "claude-2": ["Threads", "Subagents", "Fable"] });
   });
 
-  it("the session's own account takes subagents up to the ceiling", () => {
-    const own = candidate("Own", 75, 10, { isOwn: true });
-    expect(pick([own], ceiling(0.9, 0.9))?.name).toBe("Own");
-    expect(pick([{ ...own, sessionUsed: 90 }], ceiling(0.9, 0.9))).toBeUndefined();
+  it("the session's own account takes subagents until 100%", () => {
+    const own = candidate("Own", 95, 10, { isOwn: true });
+    expect(pick([own])?.name).toBe("Own");
+    expect(pick([{ ...own, sessionUsed: 100 }])).toBeUndefined();
   });
 
   it("plan size comes from the sign-in's tier", () => {

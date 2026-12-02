@@ -34,8 +34,6 @@ const account = (overrides: Partial<AccountView>): AccountView => ({
 
 const accounts = (list: AccountView[]): AccountsView => ({
   updatedAt: NOW,
-  sessionThreshold: 90,
-  weeklyThreshold: 95,
   accounts: list,
   terminalLogin: false,
 });
