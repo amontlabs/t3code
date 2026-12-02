@@ -29,6 +29,7 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as AcpErrors from "effect-acp/errors";
 import { observeAntigravitySessionEvent } from "../../extensions/acpToolCalls.ts";
+import { withAntigravityMcpProfileLive } from "../../extensions/antigravityMcp.ts";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import {
@@ -259,6 +260,7 @@ export const AntigravityDriver: ProviderDriver<
         userHome,
         tempDirectory: directories.runtimeTemp,
       }).pipe(
+        withAntigravityMcpProfileLive({ profileDirectory, userHome }),
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
