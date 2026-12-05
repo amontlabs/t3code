@@ -35,7 +35,7 @@
       "why": "extension drivers and usage readers"
     },
     "apps/server/src/settingsSecrets.ts": {
-      "budget": 2,
+      "budget": 11,
       "why": "secret fields of extension providers"
     },
     "apps/server/src/policy/managedProviders.ts": {

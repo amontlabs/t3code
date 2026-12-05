@@ -37,12 +37,12 @@ Line numbers are at v0.1.9 and drift; find each seam by the code it sits beside.
 - **Must survive**: both spreads stay last in their arrays (T3 keeps the first duplicate usage record, and the last driver of a kind), and both env unions keep the extension member.
 - **Conflict**: take upstream's version of the file, then re-add the five lines. If upstream renamed the arrays or moved driver registration elsewhere, put the spreads into the new list and update this section and `seams.json`.
 
-### `apps/server/src/settingsSecrets.ts` (budget 2)
+### `apps/server/src/settingsSecrets.ts` (budget 11)
 
 - **Lines**: import `EXTENSION_PROVIDER_CLIENTS` from `extensions/clients.ts`, not `extensions/index.ts`, which imports the drivers and so back into this file (23); `...EXTENSION_PROVIDER_CLIENTS` last in the client list inside `providerSecretFields` (45).
 - **Why**: the server's own copy of the client list, used to redact and store each provider's secret settings fields.
 - **Must survive**: the spread in whichever list maps driver kinds to `secretSettingsFields(...)`.
-- **Conflict**: take upstream's file, re-add both lines.
+- **Conflict**: take upstream's file, re-add both lines. Upstream formats the client list on one line; the spread forces it multi-line, hence the budget.
 
 ### `apps/server/src/policy/managedProviders.ts` (budget 2)
 
