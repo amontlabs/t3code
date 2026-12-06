@@ -27,7 +27,8 @@ export function UsageLimitsByAccount({
     presentations,
     now,
     driverLabel: (driver) => providerClients.get(driver)?.label,
-    ...names,
+    lastdrop: names.lastdrop,
+    lastdropCodex: names.lastdropCodex,
     order,
   });
   const links = collectExternalUsageLinks(presentations);
@@ -38,7 +39,13 @@ export function UsageLimitsByAccount({
           No provider on the selected environments reports subscription limits.
         </p>
       ) : null}
-      <UsageLimitsList groups={groups} variant="page" now={now} onReorder={setOrder} />
+      <UsageLimitsList
+        groups={groups}
+        variant="page"
+        now={now}
+        onReorder={setOrder}
+        onSetPriority={names.setClaudePriority}
+      />
       {links.map((link) => (
         <section
           key={link.url}

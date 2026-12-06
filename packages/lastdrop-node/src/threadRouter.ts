@@ -170,6 +170,7 @@ export class ThreadRouter {
         modelResetsAt: resetForModel(reading, model),
         size: planSize(status?.plan),
         isOwn: own !== undefined && own === key,
+        ...(account.priority ? { priority: true } : {}),
       });
     }
     return { candidates };

@@ -1,7 +1,7 @@
 /**
  * Which Claude account a subagent or a T3 thread runs on, from one pool: exhaust any account with room
- * (< 100%), prioritizing the soonest reset, then the smallest plan for subagents or the most room in
- * Pro-sized windows for threads.
+ * (< 100%), preferring a user-selected priority account first, then the soonest reset, then the smallest
+ * plan for subagents or the most room in Pro-sized windows for threads.
  */
 import { PRO_SIZE, type PlanSize, planSize } from "./planSize.ts";
 import { type Reading, resetForModel, usedForModel } from "./usage.ts";
@@ -26,6 +26,8 @@ export interface Candidate {
   readonly isOwn?: boolean | undefined;
   /** Pro when left out. */
   readonly size?: PlanSize | undefined;
+  /** User-selected priority account: wins ahead of reset, plan size and room checks while it has room. */
+  readonly priority?: boolean | undefined;
 }
 
 const sizeOf = (c: Candidate): PlanSize => c.size ?? PRO_SIZE;
@@ -41,6 +43,13 @@ const weeklyResetBucket = (c: Candidate): number =>
 
 const sessionResetBucket = (c: Candidate): number => resetBucket(c.sessionResetsAt);
 
+/** Negative when `a` has explicit priority over `b`. */
+function comparePriority(a: Candidate, b: Candidate): number {
+  const aPriority = a.priority === true ? 1 : 0;
+  const bPriority = b.priority === true ? 1 : 0;
+  return bPriority - aPriority;
+}
+
 /** Negative when `a` resets sooner than `b` (weekly/model reset first, then 5-hour session reset). */
 function compareReset(a: Candidate, b: Candidate): number {
   const weeklyA = weeklyResetBucket(a);
@@ -53,10 +62,10 @@ function compareReset(a: Candidate, b: Candidate): number {
 }
 
 /**
- * The subagent's account: any account with room (< 100%), preferring the soonest reset, then the smallest
- * plan, then the most room left. When no account is known to have room, one whose usage is unknown (another
- * than the session's own first) is tried: it refuses quickly if it's full, while one known to be full surely
- * fails.
+ * The subagent's account: any account with room (< 100%), preferring a priority account first, then the
+ * soonest reset, then the smallest plan, then the most room left. When no account is known to have room,
+ * one whose usage is unknown (priority first, then another than the session's own) is tried: it refuses
+ * quickly if it's full, while one known to be full surely fails.
  */
 export function pick<C extends Candidate>(candidates: ReadonlyArray<C>): C | undefined {
   const room = (c: Candidate): number | undefined => {
@@ -74,6 +83,12 @@ export function pick<C extends Candidate>(candidates: ReadonlyArray<C>): C | und
       continue;
     }
     // Ties keep the earlier one in the order.
+    const priority = comparePriority(c, best.candidate);
+    if (priority < 0) {
+      best = { candidate: c, room: r };
+      continue;
+    }
+    if (priority > 0) continue;
     const reset = compareReset(c, best.candidate);
     if (reset < 0) {
       best = { candidate: c, room: r };
@@ -87,10 +102,15 @@ export function pick<C extends Candidate>(candidates: ReadonlyArray<C>): C | und
   return best?.candidate ?? unknown(candidates);
 }
 
-/** The last resort: an account nothing is known about, another than the session's own first. */
+/** The last resort: an account nothing is known about, priority first, then another than the session's own. */
 export function unknown<C extends Candidate>(candidates: ReadonlyArray<C>): C | undefined {
   const list = candidates.filter((c) => c.sessionUsed === undefined || c.weeklyUsed === undefined);
-  return list.find((c) => !c.isOwn) ?? list[0];
+  return (
+    list.find((c) => c.priority === true && !c.isOwn) ??
+    list.find((c) => c.priority === true) ??
+    list.find((c) => !c.isOwn) ??
+    list[0]
+  );
 }
 
 /**
@@ -107,8 +127,9 @@ export function threadRoom(c: Candidate): number | undefined {
 
 /**
  * The account a T3 Code thread starts on, or moves to when moving costs nothing: any account with room
- * (< 100%), preferring the soonest reset, then the most room in Pro-sized windows. If none is known to have
- * room, one whose usage is unknown. Undefined when every account is at a limit.
+ * (< 100%), preferring a priority account first, then the soonest reset, then the most room in Pro-sized
+ * windows. If none is known to have room, one whose usage is unknown. Undefined when every account is at a
+ * limit.
  */
 export function pickForThread<C extends Candidate>(candidates: ReadonlyArray<C>): C | undefined {
   let found: { candidate: C; room: number } | undefined;
@@ -119,6 +140,12 @@ export function pickForThread<C extends Candidate>(candidates: ReadonlyArray<C>)
       found = { candidate: c, room: r };
       continue;
     }
+    const priority = comparePriority(c, found.candidate);
+    if (priority < 0) {
+      found = { candidate: c, room: r };
+      continue;
+    }
+    if (priority > 0) continue;
     const reset = compareReset(c, found.candidate);
     if (reset < 0 || (reset === 0 && r > found.room)) found = { candidate: c, room: r };
   }
@@ -135,6 +162,7 @@ export function routingBadges(
     readonly id: string;
     readonly reading: Reading;
     readonly plan?: string | undefined;
+    readonly priority?: boolean | undefined;
   }>,
 ): Readonly<Record<string, ReadonlyArray<string>>> {
   const usable = accounts.filter((a) => a.reading.usable);
@@ -149,6 +177,7 @@ export function routingBadges(
       weeklyResetsAt: a.reading.resetsAt?.["Weekly"],
       modelResetsAt: resetForModel(a.reading, model),
       size: planSize(a.plan),
+      priority: a.priority,
     }));
   const badges: Record<string, string[]> = {};
   const mark = (id: string | undefined, badge: string) => {

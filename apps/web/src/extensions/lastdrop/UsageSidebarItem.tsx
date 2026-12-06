@@ -22,13 +22,15 @@ function useLimitGroups(now: number, active: boolean) {
   const presentations = useAtomValue(environmentPresentations.presentationsWithProvidersAtom);
   const [order] = useLimitOrder();
   const names = useLimitNames(usePrimaryEnvironmentId(), active);
-  return limitGroups({
+  const groups = limitGroups({
     presentations,
     now,
     driverLabel: (driver) => providerClients.get(driver)?.label,
-    ...names,
+    lastdrop: names.lastdrop,
+    lastdropCodex: names.lastdropCodex,
     order,
   });
+  return { groups, setClaudePriority: names.setClaudePriority };
 }
 
 export function UsageSidebarItem({
@@ -44,7 +46,7 @@ export function UsageSidebarItem({
   const [openedAt, setOpenedAt] = useState(() => Date.now());
   // Keyboard focus opens the card too; screen readers get it as the button's description, the name stays "Usage".
   const summaryId = useId();
-  const groups = useLimitGroups(openedAt, open);
+  const { groups, setClaudePriority } = useLimitGroups(openedAt, open);
   return (
     <SidebarMenuItem className="shrink-0">
       <span id={summaryId} className="sr-only">
@@ -74,7 +76,12 @@ export function UsageSidebarItem({
             {groups.length === 0 ? (
               <span className="text-muted-foreground text-xs">No account reports limits yet.</span>
             ) : (
-              <UsageLimitsList groups={groups} variant="card" now={openedAt} />
+              <UsageLimitsList
+                groups={groups}
+                variant="card"
+                now={openedAt}
+                onSetPriority={setClaudePriority}
+              />
             )}
           </div>
         </PreviewCardPopup>

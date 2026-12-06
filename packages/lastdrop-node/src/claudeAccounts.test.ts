@@ -163,4 +163,40 @@ exit 1
     expect(NodeFS.existsSync(`${claudeFolder(t.paths, "Pro")}/.claude.json`)).toBe(true);
     expect(NodeFS.existsSync(accountsFile(t.paths))).toBe(true);
   });
+
+  it("sets, switches and clears the priority Claude account", async () => {
+    olderList();
+    await accounts.change({ action: "add", name: "Pro" });
+    await accounts.change({ action: "add", name: "Max" });
+
+    const first = await accounts.change({ action: "setPriority", key: "Pro" });
+    expect(first.view.accounts.map((a) => [a.key, a.priority])).toEqual([
+      ["main", undefined],
+      ["Pro", true],
+      ["Max", undefined],
+    ]);
+    expect(pool(await loadAccounts(t.paths, 0), "claude").map((a) => [a.key, a.priority])).toEqual([
+      ["main", undefined],
+      ["Pro", true],
+      ["Max", undefined],
+    ]);
+
+    const switched = await accounts.change({ action: "setPriority", key: "Max" });
+    expect(switched.view.accounts.map((a) => [a.key, a.priority])).toEqual([
+      ["main", undefined],
+      ["Pro", undefined],
+      ["Max", true],
+    ]);
+
+    const cleared = await accounts.change({ action: "setPriority", key: null });
+    expect(cleared.view.accounts.map((a) => [a.key, a.priority])).toEqual([
+      ["main", undefined],
+      ["Pro", undefined],
+      ["Max", undefined],
+    ]);
+
+    await expect(accounts.change({ action: "setPriority", key: "missing" })).rejects.toBeInstanceOf(
+      AccountChangeError,
+    );
+  });
 });

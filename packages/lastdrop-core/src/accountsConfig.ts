@@ -30,6 +30,8 @@ export interface Account {
   readonly menuBar?: string | undefined;
   /** Notify at this share used (0...1); undefined never. */
   readonly notifyAt?: number | undefined;
+  /** Runs ahead of reset, plan size and room checks while it has room; at most one per provider. */
+  readonly priority?: boolean | undefined;
 }
 
 export interface AccountsConfig {
@@ -78,12 +80,23 @@ export const findAccount = (config: AccountsConfig, id: string): Account | undef
  */
 export function normalize(config: AccountsConfig): AccountsConfig {
   const seen = new Set<string>();
-  const accounts = config.accounts.filter((a) => {
-    const id = accountId(a);
-    if (seen.has(id)) return false;
-    seen.add(id);
-    return true;
-  });
+  const seenPriority = new Set<ProviderId>();
+  const accounts = config.accounts
+    .filter((a) => {
+      const id = accountId(a);
+      if (seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    })
+    .map((a) => {
+      if (a.priority === true && !seenPriority.has(a.provider)) {
+        seenPriority.add(a.provider);
+        return a;
+      }
+      if (a.priority === undefined) return a;
+      const { priority: _, ...rest } = a;
+      return rest;
+    });
   for (const provider of PROVIDERS) {
     if (provider === "claude" || seen.has(accountId(mainAccount(provider)))) continue;
     const first = accounts.findIndex((a) => a.provider === provider);
@@ -158,6 +171,27 @@ export function move(config: AccountsConfig, id: string, by: number): AccountsCo
   return {
     ...config,
     accounts: config.accounts.map((a) => (a.provider === account.provider ? own[next++]! : a)),
+  };
+}
+
+/** Sets `provider`'s priority account to `key`, or clears it when `key` is undefined. */
+export function setPriority(
+  config: AccountsConfig,
+  provider: ProviderId,
+  key: string | undefined,
+): AccountsConfig {
+  const own = pool(config, provider);
+  if (key !== undefined && !own.some((a) => a.key === key)) return config;
+  if (own.every((a) => (a.priority === true) === (a.key === key))) return config;
+  return {
+    ...config,
+    accounts: config.accounts.map((a) => {
+      if (a.provider !== provider) return a;
+      if (a.key === key) return { ...a, priority: true };
+      if (a.priority === undefined) return a;
+      const { priority: _, ...rest } = a;
+      return rest;
+    }),
   };
 }
 
@@ -273,6 +307,7 @@ export function decodeAccountsConfig(json: string, now: number): AccountsConfig 
         addedAt: added === undefined ? now : added * 1000,
         menuBar: str(raw["menuBar"]),
         notifyAt: num(raw["notifyAt"]),
+        priority: raw["priority"] === true ? true : undefined,
       }),
     );
   }
@@ -318,6 +353,7 @@ export function encodeAccountsConfig(config: AccountsConfig): string {
         menuBar: a.menuBar,
         name: a.name,
         notifyAt: a.notifyAt,
+        priority: a.priority === true ? true : undefined,
         provider: a.provider,
       }),
     ),

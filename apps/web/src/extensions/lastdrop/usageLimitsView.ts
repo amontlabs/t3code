@@ -55,6 +55,10 @@ export interface LimitEntry {
   readonly more: ReadonlyArray<LimitMeter>;
   /** Where new work goes now (lastdrop's Claude accounts). */
   readonly nextFor: ReadonlyArray<string>;
+  /** lastdrop's Claude account key when this row is one of the fork's Claude accounts. */
+  readonly priorityKey: string | undefined;
+  /** User-selected priority Claude account: runs ahead of reset, plan size and room checks while it has room. */
+  readonly priority: boolean;
   /** Why there is no reading. */
   readonly notice: string | undefined;
   /** T3's account, for redeeming banked resets. */
@@ -184,7 +188,9 @@ export function limitGroups(input: {
     driver: ServerProvider["driver"],
     email: string | undefined,
     sourceId: string | undefined,
-  ): Pick<AccountView, "name" | "plan" | "nextFor"> | undefined => {
+  ):
+    | (Pick<AccountView, "name" | "plan" | "nextFor" | "priority"> & { readonly key?: string })
+    | undefined => {
     if (driver === "claudeAgent") {
       return (
         named.get(emailKey(email)) ??
@@ -217,12 +223,18 @@ export function limitGroups(input: {
       detail: base.email && base.email !== name ? base.email : undefined,
       plan: shortPlan(base.plan ?? known?.plan),
       nextFor: known?.nextFor ?? [],
+      priorityKey: driver === "claudeAgent" ? known?.key : undefined,
+      priority: driver === "claudeAgent" && known?.priority === true,
       keys: keysByAccount.get(base.key) ?? [],
       ...rest,
     };
   };
 
   for (const account of collectLimitAccounts(presentations)) {
+    const sourceId =
+      account.redeem && "accountId" in account.redeem.input
+        ? account.redeem.input.accountId
+        : undefined;
     add(
       account.driver,
       entry(
@@ -232,6 +244,7 @@ export function limitGroups(input: {
           name: account.email ?? account.displayName ?? account.key,
           email: account.email,
           plan: account.plan,
+          ...(sourceId === undefined ? {} : { sourceId }),
         },
         { ...splitWindows(account.limits.windows, now), notice: undefined, account },
       ),
@@ -348,7 +361,11 @@ export function limitsSummary(groups: ReadonlyArray<LimitGroup>): string {
           [...entry.main, ...entry.more]
             .map((meter) => `${meter.label} ${meter.detail ?? `${meter.leftPercent}% left`}`)
             .join(", ");
-        const next = entry.nextFor.length > 0 ? ` (next for ${entry.nextFor.join(", ")})` : "";
+        const tags = [
+          ...(entry.priority ? ["priority"] : []),
+          ...(entry.nextFor.length > 0 ? [`next for ${entry.nextFor.join(", ")}`] : []),
+        ];
+        const next = tags.length > 0 ? ` (${tags.join("; ")})` : "";
         return detail ? `${entry.name}${next}: ${detail}` : `${entry.name}${next}`;
       });
       const text = `${group.label}: ${entries.join("; ")}`;

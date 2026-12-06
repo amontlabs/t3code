@@ -70,6 +70,8 @@ export interface AccountView {
   readonly rateLimitedUntil?: number | undefined;
   /** Where new work goes now: "Threads", "Subagents", or a model's subagents ("Fable"). */
   readonly nextFor?: ReadonlyArray<string> | undefined;
+  /** User-selected priority account: runs ahead of reset, plan size and room checks while it has room. */
+  readonly priority?: boolean | undefined;
 }
 
 export interface AccountsView {
@@ -268,6 +270,7 @@ export class AccountsMonitor {
         id: key,
         plan,
         reading: { ...reading, usable: signInState === "ok" && uuid !== undefined },
+        ...(account.priority ? { priority: true } : {}),
       });
       views.push(
         dropUndefined({
@@ -297,6 +300,7 @@ export class AccountsMonitor {
             status?.blockedUntil !== undefined && status.blockedUntil > now
               ? status.blockedUntil
               : undefined,
+          priority: account.priority ? true : undefined,
         }) as AccountView,
       );
     }

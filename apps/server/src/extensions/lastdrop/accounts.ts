@@ -181,6 +181,7 @@ const AccountChangeBody = Schema.Union([
   Schema.Struct({ action: Schema.Literal("rename"), key: AccountKey, name: Schema.String }),
   Schema.Struct({ action: Schema.Literal("move"), key: AccountKey, by: Schema.Literals([-1, 1]) }),
   Schema.Struct({ action: Schema.Literal("remove"), key: AccountKey }),
+  Schema.Struct({ action: Schema.Literal("setPriority"), key: Schema.NullOr(AccountKey) }),
   Schema.Struct({ action: Schema.Literal("import") }),
   Schema.Struct({ action: Schema.Literal("signIn"), key: AccountKey }),
   Schema.Struct({ action: Schema.Literal("submitCode"), key: AccountKey, code: Schema.String }),

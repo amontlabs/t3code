@@ -17,6 +17,7 @@ import {
   pool,
   remove,
   rename,
+  setPriority,
 } from "@t3tools/lastdrop-core";
 
 import { appClaudeAccounts } from "./appImport.ts";
@@ -43,6 +44,7 @@ export type AccountChange =
   | { readonly action: "rename"; readonly key: string; readonly name: string }
   | { readonly action: "move"; readonly key: string; readonly by: -1 | 1 }
   | { readonly action: "remove"; readonly key: string }
+  | { readonly action: "setPriority"; readonly key: string | null }
   | { readonly action: "import" }
   | { readonly action: "signIn"; readonly key: string }
   | { readonly action: "submitCode"; readonly key: string; readonly code: string }
@@ -136,6 +138,19 @@ export class ClaudeAccounts {
           this.logins.cancel(change.key);
           await this.forgetSignIn(change.key);
           this.options.log?.(`removed the ${change.key} account`);
+          break;
+        }
+        case "setPriority": {
+          if (change.key === null) {
+            const config = await loadAccounts(paths, this.now());
+            const next = setPriority(config, "claude", undefined);
+            if (next !== config) await saveAccounts(paths, next);
+            this.options.log?.("cleared the priority Claude account");
+          } else {
+            const targetKey = change.key;
+            await this.edit(targetKey, (config) => setPriority(config, "claude", targetKey));
+            this.options.log?.(`set ${targetKey} as the priority Claude account`);
+          }
           break;
         }
         case "import":

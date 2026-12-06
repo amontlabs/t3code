@@ -4,7 +4,7 @@ This is [T3 Code](https://github.com/pingdotgg/t3code) with a few additions. It 
 
 What it adds:
 
-- **Several Claude accounts, used automatically.** Each conversation runs on the account with the most room left, and moves on to another account when one hits its limit.
+- **Several Claude accounts, used automatically.** Each conversation runs on the best available account (or the one you prioritize while it has room), and moves on to another account when one hits its limit.
 - **Your own agents.** Set up agents on Codex, Antigravity, Z.ai or Claude, each with backups to try next if one is unavailable. They show up as models with their own icons and effort menus. Give each agent an icon and color, and its subagents are easy to tell apart in a thread; hover one to see which model it's running on, backups included.
 - **Antigravity agents reach a repository's other worktrees.** An agent started in one checkout can also read the worktrees of the same repository, and work in those whose path sorts after its own, so an orchestrator can send it to the worktree of its task.
 - **Antigravity sessions use your MCP servers and permissions.** Global MCP servers from `~/.gemini/config/mcp_config.json` are linked into each Antigravity profile, per-profile settings are kept across launches, and `mcp(...)` permission rules from your Antigravity settings apply in Auto and Auto-accept edits modes without prompting on every call.

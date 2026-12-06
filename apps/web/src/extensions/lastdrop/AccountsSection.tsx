@@ -4,7 +4,7 @@
  * `POST /api/lastdrop/accounts`; then Z.ai and OpenRouter (`GET /api/lastdrop/endpoints`). Shown on every
  * Claude-driver card; on lastdrop's own Z.ai or OpenRouter instance, only that provider.
  */
-import { ArrowDownIcon, ArrowUpIcon, PencilIcon, Trash2Icon } from "lucide-react";
+import { ArrowDownIcon, ArrowUpIcon, PencilIcon, StarIcon, Trash2Icon } from "lucide-react";
 import { type FormEvent, useState } from "react";
 
 import {
@@ -19,6 +19,7 @@ import {
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
 import { SettingsSection } from "~/components/settings/settingsLayout";
 import { cn } from "~/lib/utils";
 
@@ -162,6 +163,14 @@ function AccountRow(props: {
             </span>
             {account.plan ? <Badge variant="secondary">{account.plan}</Badge> : null}
             <Badge variant={signIn.variant}>{signIn.text}</Badge>
+            {account.priority ? (
+              <Tooltip>
+                <TooltipTrigger render={<Badge variant="warning">Priority</Badge>} />
+                <TooltipPopup side="top">
+                  Runs ahead of earliest-reset and room checks while it has room.
+                </TooltipPopup>
+              </Tooltip>
+            ) : null}
             {account.email ? (
               <span className="truncate text-xs text-muted-foreground">{account.email}</span>
             ) : null}
@@ -205,6 +214,36 @@ function AccountRow(props: {
                 {account.signIn === "ok" ? "Sign in again" : "Sign in"}
               </Button>
             ) : null}
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    size="icon-xs"
+                    variant={account.priority ? "ghost-warning" : "ghost"}
+                    aria-label={
+                      account.priority
+                        ? `Clear priority for ${accountTitle(account)}`
+                        : `Prioritize ${accountTitle(account)}`
+                    }
+                    aria-pressed={account.priority === true}
+                    disabled={busy}
+                    onClick={() =>
+                      void run({
+                        action: "setPriority",
+                        key: account.priority ? null : account.key,
+                      })
+                    }
+                  >
+                    <StarIcon className={cn(account.priority && "fill-current text-warning")} />
+                  </Button>
+                }
+              />
+              <TooltipPopup side="top">
+                {account.priority
+                  ? "Priority account: used ahead of earliest-reset and room checks while it has room. Click to return to automatic routing."
+                  : "Prioritize this account ahead of earliest-reset and room checks while it has room."}
+              </TooltipPopup>
+            </Tooltip>
             <Button
               size="icon-xs"
               variant="ghost"

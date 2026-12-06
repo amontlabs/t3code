@@ -23,13 +23,14 @@ import {
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import type { ServerProvider, UsageLimitSourceKey } from "@t3tools/contracts";
-import { GripVerticalIcon } from "lucide-react";
-import type { ReactElement, ReactNode, SVGProps } from "react";
+import { GripVerticalIcon, StarIcon } from "lucide-react";
+import { type ReactElement, type ReactNode, type SVGProps, useState } from "react";
 
 import { ProviderInstanceIcon } from "~/components/chat/ProviderInstanceIcon";
 import { OpenRouterIcon } from "~/components/Icons";
 import { ResetCredits } from "~/components/usage/UsageLimits";
 import { Badge } from "~/components/ui/badge";
+import { Button } from "~/components/ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
 import { cn } from "~/lib/utils";
 
@@ -99,9 +100,26 @@ function Tip({
   );
 }
 
-const nextHelp = (badge: string) =>
-  NEXT_HELP[badge] ??
-  `New ${badge} subagents run here: the soonest reset with ${badge} room left, or the smallest plan on a tie.`;
+const nextHelp = (badge: string, priority: boolean) => {
+  if (priority) {
+    if (badge === "Threads") {
+      return "New Claude threads start on this account: selected as priority while it has room left.";
+    }
+    if (badge === "Subagents") {
+      return "New Claude subagents run here: selected as priority while it has room left.";
+    }
+    return `New ${badge} subagents run here: selected as priority while it has ${badge} room left.`;
+  }
+  return (
+    NEXT_HELP[badge] ??
+    `New ${badge} subagents run here: the soonest reset with ${badge} room left, or the smallest plan on a tie.`
+  );
+};
+
+const priorityHelp = (priority: boolean) =>
+  priority
+    ? "Priority account: used ahead of earliest-reset and room checks while it has room. Click to return to automatic routing."
+    : "Prioritize this account ahead of earliest-reset and room checks while it has room.";
 
 function Bar({ meter, className }: { readonly meter: LimitMeter; readonly className: string }) {
   const left = meter.leftPercent;
@@ -330,6 +348,9 @@ function Entry({
   variant,
   now,
   handle = null,
+  onTogglePriority,
+  priorityBusy = false,
+  priorityError,
 }: {
   readonly entry: LimitEntry;
   readonly group: LimitGroup;
@@ -339,6 +360,9 @@ function Entry({
   readonly alone: boolean;
   readonly variant: Variant;
   readonly now: number;
+  readonly onTogglePriority?: ((entry: LimitEntry) => void) | undefined;
+  readonly priorityBusy?: boolean;
+  readonly priorityError?: string | undefined;
 }) {
   const title = alone ? group.label : entry.name;
   const tip = alone ? [entry.name, entry.detail].filter(Boolean).join(" · ") : entry.detail;
@@ -346,6 +370,41 @@ function Entry({
   const logo = variant === "page" ? "size-4" : "size-3.5";
   const redeem = entry.account?.redeem;
   const credits = entry.account?.limits.resetCredits;
+  const canPrioritize =
+    entry.priorityKey !== undefined &&
+    onTogglePriority !== undefined &&
+    (group.entries.length > 1 || entry.priority);
+  const priorityLabel = entry.priority
+    ? `Clear priority for ${entry.name}`
+    : `Prioritize ${entry.name}`;
+  const priorityControl = canPrioritize ? (
+    <Tip tip={priorityHelp(entry.priority)}>
+      <Button
+        size={variant === "page" ? "micro" : "icon-tiny"}
+        variant={
+          entry.priority
+            ? variant === "page"
+              ? "warning-outline"
+              : "ghost-warning"
+            : "ghost-muted"
+        }
+        aria-pressed={entry.priority}
+        aria-label={priorityLabel}
+        disabled={priorityBusy}
+        onClick={() => onTogglePriority(entry)}
+      >
+        <StarIcon className={cn(entry.priority && "fill-current text-warning")} />
+        {variant === "page" ? (entry.priority ? "Priority" : "Prioritize") : null}
+      </Button>
+    </Tip>
+  ) : entry.priority ? (
+    <Tip tip="Priority account: used ahead of earliest-reset and room checks while it has room.">
+      <Badge variant="warning" size="sm">
+        <StarIcon className="fill-current" />
+        Priority
+      </Badge>
+    </Tip>
+  ) : null;
   return (
     <div
       className={cn("flex flex-col", variant === "page" ? "gap-2.5 px-4 py-3" : "gap-1.5 py-1.5")}
@@ -374,19 +433,21 @@ function Entry({
         {variant === "page" && detail ? (
           <span className="min-w-0 truncate text-xs text-muted-foreground">{detail}</span>
         ) : null}
-        {entry.nextFor.length > 0 ? (
+        {entry.nextFor.length > 0 || priorityControl !== null ? (
           <span className="ms-auto flex shrink-0 items-center gap-1">
             {entry.nextFor.map((badge) => (
-              <Tip key={badge} tip={nextHelp(badge)}>
+              <Tip key={badge} tip={nextHelp(badge, entry.priority)}>
                 <Badge variant="info" size="sm">
                   {badge}
                 </Badge>
               </Tip>
             ))}
+            {priorityControl}
           </span>
         ) : null}
       </div>
       <div className={cn("flex flex-col", variant === "page" ? "gap-2 ps-5.5" : "gap-1.5 ps-5")}>
+        {priorityError ? <span className="text-xs text-destructive">{priorityError}</span> : null}
         {entry.notice ? (
           <span className="text-xs text-muted-foreground">{entry.notice}</span>
         ) : (
@@ -428,13 +489,35 @@ export function UsageLimitsList({
   variant,
   now,
   onReorder,
+  onSetPriority,
 }: {
   readonly groups: ReadonlyArray<LimitGroup>;
   readonly variant: Variant;
   readonly now: number;
   /** Lets the page drag providers and accounts; the card only follows the order. */
   readonly onReorder?: Reorder | undefined;
+  /** Sets or clears lastdrop's priority Claude account; undefined when read-only. */
+  readonly onSetPriority?: ((key: string | null) => Promise<string | undefined>) | undefined;
 }) {
+  const [priorityBusy, setPriorityBusy] = useState(false);
+  const [priorityError, setPriorityError] = useState<
+    { readonly key: string; readonly message: string } | undefined
+  >();
+  const togglePriority =
+    onSetPriority === undefined
+      ? undefined
+      : (entry: LimitEntry) => {
+          if (entry.priorityKey === undefined || priorityBusy) return;
+          const nextKey = entry.priority ? null : entry.priorityKey;
+          setPriorityBusy(true);
+          setPriorityError(undefined);
+          void onSetPriority(nextKey).then((failed) => {
+            setPriorityBusy(false);
+            if (failed !== undefined) {
+              setPriorityError({ key: entry.key, message: failed });
+            }
+          });
+        };
   const sortable = variant === "page" && onReorder !== undefined;
   const providerIds = groups.map((group) => String(group.driver));
   const sections = groups.map((group) => {
@@ -456,6 +539,9 @@ export function UsageLimitsList({
               variant={variant}
               now={now}
               handle={handle}
+              onTogglePriority={togglePriority}
+              priorityBusy={priorityBusy}
+              priorityError={priorityError?.key === entry.key ? priorityError.message : undefined}
             />
           )}
         </Sortable>
@@ -467,6 +553,9 @@ export function UsageLimitsList({
           alone={alone && variant === "card"}
           variant={variant}
           now={now}
+          onTogglePriority={togglePriority}
+          priorityBusy={priorityBusy}
+          priorityError={priorityError?.key === entry.key ? priorityError.message : undefined}
         />
       ),
     );

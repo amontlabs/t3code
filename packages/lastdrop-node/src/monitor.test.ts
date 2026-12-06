@@ -6,6 +6,7 @@ import {
   keychainService,
   append,
   emptyConfig,
+  setPriority,
 } from "@t3tools/lastdrop-core";
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 import * as NodeFS from "node:fs";
@@ -263,5 +264,60 @@ describe("the accounts monitor", () => {
     await expect(monitor.redeemReset("main", "g1", "req-4")).rejects.toThrow(
       "There's no Claude account main.",
     );
+  });
+
+  it("reports the priority account and places nextFor routing badges on it over closer resets", async () => {
+    const config = setPriority(
+      append(append(emptyConfig(), { provider: "claude", key: "Sooner", addedAt: 0 }), {
+        provider: "claude",
+        key: "Later",
+        addedAt: 0,
+      }),
+      "claude",
+      "Later",
+    );
+    t.write(accountsFile(t.paths), encodeAccountsConfig(config));
+    for (const [key, uuid, plan] of [
+      ["Sooner", mainUUID, "pro"],
+      ["Later", proUUID, "max"],
+    ] as const) {
+      const folder = claudeFolder(t.paths, key)!;
+      t.write(`${folder}/.claude.json`, {
+        oauthAccount: { accountUuid: uuid, emailAddress: `${key.toLowerCase()}@example.com` },
+      });
+      t.setKeychain(keychainService(folder), blob(at + 3_600_000, plan));
+    }
+    const fetch: FetchLike = async (url, init) => {
+      const isLater = init.headers["Authorization"]?.endsWith("max");
+      const body = url.endsWith("/profile")
+        ? { organization: { plan_display_name: isLater ? "Ultra" : "Max 5x" } }
+        : url.includes("cedar_ember")
+          ? { cedar_ember: null }
+          : {
+              five_hour: { utilization: isLater ? 40 : 10, resets_at: "2026-11-14T16:00:00+00:00" },
+              seven_day: {
+                utilization: isLater ? 50 : 80,
+                resets_at: isLater ? "2026-11-21T10:00:00+00:00" : "2026-11-15T10:00:00+00:00",
+              },
+            };
+      return {
+        status: 200,
+        headers: { get: () => "application/json" },
+        text: async () => JSON.stringify(body),
+      };
+    };
+    const monitor = new AccountsMonitor({
+      paths: t.paths,
+      env: {},
+      fetch,
+      sessionId: "s",
+      now: () => at,
+      renew: async () => false,
+    });
+    const view = await monitor.view();
+    expect(view.accounts.map((a) => [a.key, a.priority, a.nextFor])).toEqual([
+      ["Sooner", undefined, undefined],
+      ["Later", true, ["Threads", "Subagents"]],
+    ]);
   });
 });

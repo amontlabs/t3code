@@ -5,6 +5,7 @@ import {
   append,
   emptyConfig,
   encodeAccountsConfig,
+  setPriority,
   TERMINAL_KEY,
 } from "@t3tools/lastdrop-core";
 import * as NodeFS from "node:fs";
@@ -259,6 +260,56 @@ describe("the thread router", () => {
     expect(
       (await route({ sessionId: "f3" }, { model: "claude-fable-5-2" })).decision?.account,
     ).toBe("Ultra");
+  });
+
+  it("a priority Claude account takes precedence over closer resets and plan size until full or troubled", async () => {
+    const day = 24 * 60 * MIN;
+    let config = emptyConfig();
+    for (const key of ["Pro", "Ultra"]) {
+      config = append(config, { provider: "claude", key, addedAt: 0 });
+    }
+    t.write(accountsFile(t.paths), encodeAccountsConfig(setPriority(config, "claude", "Ultra")));
+    statuses = {
+      Pro: {
+        session: 0,
+        weekly: 93,
+        models: { Fable: 97 },
+        at,
+        plan: "Max 5x",
+        resetsAt: { Weekly: at + day, Fable: at + day },
+      },
+      Ultra: {
+        session: 10,
+        weekly: 6,
+        models: { Fable: 7 },
+        at,
+        plan: "Ultra",
+        resetsAt: { Weekly: at + 7 * day, Fable: at + 7 * day },
+      },
+    };
+    // Priority wins for main threads, delegated children, and one-off text generation despite Pro resetting sooner.
+    expect(
+      (await route({ sessionId: "p1" }, { model: "claude-fable-5-2" })).decision?.account,
+    ).toBe("Ultra");
+    expect(
+      (await route({ sessionId: "p2" }, { model: "claude-fable-5-2", delegated: true })).decision
+        ?.account,
+    ).toBe("Ultra");
+    const oneOff = await router.oneOffEnvironment("claude-fable-5-2", { PATH: "/bin" });
+    expect(oneOff?.["CLAUDE_SECURESTORAGE_CONFIG_DIR"]).toBe(claudeFolder(t.paths, "Ultra"));
+
+    // Troubled or full priority falls back to normal checks.
+    router.markTroubled("Ultra");
+    expect((await route({ sessionId: "p3" })).decision?.account).toBe("Pro");
+    at += 11 * MIN;
+    statuses = {
+      Pro: { ...statuses["Pro"]!, at },
+      Ultra: { ...statuses["Ultra"]!, at },
+    };
+    at += 1_000;
+    router.markFull("Ultra");
+    expect((await route({ sessionId: "p4" })).decision?.account).toBe("Pro");
+    expect((await router.limitNotice("Ultra", "claude-fable-5-2", false)).to).toBe("Pro");
   });
 
   it("an account whose retries were spent is left alone for a while", async () => {

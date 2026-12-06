@@ -211,6 +211,72 @@ describe("choosing an account", () => {
       },
     ]);
     expect(sooner).toEqual({ "claude-2": ["Threads", "Subagents", "Fable"] });
+
+    // A priority account wins over a closer reset, falling back per-model or globally once full.
+    const prioritized = routingBadges([
+      {
+        id: "main",
+        plan: "Ultra",
+        priority: true,
+        reading: reading(0, 6, { Fable: 7 }, { Weekly: T0 + 7 * DAY, Fable: T0 + 7 * DAY }),
+      },
+      {
+        id: "claude-2",
+        plan: "Max 5x",
+        reading: reading(0, 93, { Fable: 97 }, { Weekly: T0 + DAY, Fable: T0 + DAY }),
+      },
+    ]);
+    expect(prioritized).toEqual({ main: ["Threads", "Subagents", "Fable"] });
+
+    const modelFull = routingBadges([
+      {
+        id: "main",
+        plan: "Ultra",
+        priority: true,
+        reading: reading(0, 6, { Fable: 100 }, { Weekly: T0 + 7 * DAY, Fable: T0 + 7 * DAY }),
+      },
+      {
+        id: "claude-2",
+        plan: "Max 5x",
+        reading: reading(0, 93, { Fable: 97 }, { Weekly: T0 + DAY, Fable: T0 + DAY }),
+      },
+    ]);
+    expect(modelFull).toEqual({ main: ["Threads", "Subagents"], "claude-2": ["Fable"] });
+  });
+
+  it("a priority account wins ahead of earlier resets, smaller plans and more room until full", () => {
+    const priorityUltra = candidate("main", 80, 90, {
+      modelUsed: 95,
+      weeklyResetsAt: T0 + 7 * DAY,
+      sessionResetsAt: T0 + 5 * HOUR,
+      modelResetsAt: T0 + 7 * DAY,
+      size: planSize("Ultra"),
+      priority: true,
+    });
+    const soonerMax = candidate("claude-2", 5, 10, {
+      modelUsed: 10,
+      weeklyResetsAt: T0 + DAY,
+      sessionResetsAt: T0 + HOUR,
+      modelResetsAt: T0 + DAY,
+      size: planSize("Max 5x"),
+    });
+    expect(pickForThread([soonerMax, priorityUltra])?.id).toBe("main");
+    expect(pick([soonerMax, priorityUltra])?.id).toBe("main");
+
+    // Once full on session, weekly, or the requested model, normal checks take over.
+    expect(pickForThread([soonerMax, { ...priorityUltra, sessionUsed: 100 }])?.id).toBe("claude-2");
+    expect(pick([soonerMax, { ...priorityUltra, weeklyUsed: 100 }])?.id).toBe("claude-2");
+    expect(pick([soonerMax, { ...priorityUltra, modelUsed: 100 }])?.id).toBe("claude-2");
+
+    // Unknown priority still yields to known room, but wins among unknown accounts.
+    const unknownPriority = candidate("main", undefined, undefined, { priority: true });
+    expect(pickForThread([unknownPriority, soonerMax])?.id).toBe("claude-2");
+    expect(pickForThread([candidate("other", undefined, undefined), unknownPriority])?.id).toBe(
+      "main",
+    );
+    expect(
+      pick([candidate("other", undefined, undefined), { ...unknownPriority, isOwn: true }])?.id,
+    ).toBe("main");
   });
 
   it("the session's own account takes subagents until 100%", () => {

@@ -19,6 +19,8 @@ export interface AccountView {
   readonly rateLimitedUntil?: number;
   /** Where new work goes now: "Threads", "Subagents", or a model's subagents ("Fable"). */
   readonly nextFor?: ReadonlyArray<string>;
+  /** User-selected priority account: runs ahead of reset, plan size and room checks while it has room. */
+  readonly priority?: boolean;
   /** A sign-in started here, waiting for the code its page shows. */
   readonly signInUrl?: string;
   readonly signInError?: string;
@@ -39,6 +41,7 @@ export type AccountChange =
   | { readonly action: "rename"; readonly key: string; readonly name: string }
   | { readonly action: "move"; readonly key: string; readonly by: -1 | 1 }
   | { readonly action: "remove"; readonly key: string }
+  | { readonly action: "setPriority"; readonly key: string | null }
   | { readonly action: "import" }
   | { readonly action: "signIn"; readonly key: string }
   | { readonly action: "submitCode"; readonly key: string; readonly code: string }

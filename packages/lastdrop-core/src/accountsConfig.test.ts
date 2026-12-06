@@ -22,7 +22,9 @@ import {
   orderedClaude,
   pool,
   remove,
+  rename,
   replaceClaudePool,
+  setPriority,
   slug,
 } from "./accountsConfig.ts";
 
@@ -174,6 +176,48 @@ describe("accounts", () => {
     expect(pro?.name).toBe("Work");
     expect(pro?.menuBar).toBe("both");
     expect(pro?.notifyAt).toBe(0.9);
+  });
+
+  it("sets, switches, clears, persists and normalizes a provider's priority account", () => {
+    let config = emptyConfig();
+    config = added(config, "claude", "Alpha").config;
+    config = added(config, "claude", "Beta").config;
+    config = added(config, "codex", "Work").config;
+    expect(setPriority(config, "claude", "Missing")).toBe(config);
+    expect(setPriority(config, "claude", undefined)).toBe(config);
+
+    config = setPriority(config, "claude", "Beta");
+    expect(findAccount(config, "claude.Beta")?.priority).toBe(true);
+    expect(findAccount(config, "claude.Alpha")?.priority).toBeUndefined();
+    expect(setPriority(config, "claude", "Beta")).toBe(config);
+
+    // Survives rename, move, replaceClaudePool and JSON round-trip.
+    config = rename(config, "claude.Beta", "Work Beta");
+    config = move(config, "claude.Beta", -1);
+    config = replaceClaudePool(config, claudeView(config));
+    const roundTripped = decodeAccountsConfig(encodeAccountsConfig(config), now)!;
+    expect(findAccount(roundTripped, "claude.Beta")?.priority).toBe(true);
+    expect(findAccount(roundTripped, "claude.Alpha")?.priority).toBeUndefined();
+
+    // Switching moves priority; clearing removes it; other providers are untouched.
+    let switched = setPriority(setPriority(roundTripped, "codex", "Work"), "claude", "Alpha");
+    expect(findAccount(switched, "claude.Alpha")?.priority).toBe(true);
+    expect(findAccount(switched, "claude.Beta")?.priority).toBeUndefined();
+    expect(findAccount(switched, "codex.Work")?.priority).toBe(true);
+    switched = setPriority(switched, "claude", undefined);
+    expect(pool(switched, "claude").some((a) => a.priority)).toBe(false);
+    expect(findAccount(switched, "codex.Work")?.priority).toBe(true);
+    expect(encodeAccountsConfig(setPriority(switched, "codex", undefined))).not.toContain(
+      '"priority"',
+    );
+
+    // Hand-edited JSON with two priority accounts in one provider keeps only the first.
+    const dup = decodeAccountsConfig(
+      `{"accounts":[{"provider":"claude","key":"Alpha","addedAt":1,"priority":true},{"provider":"claude","key":"Beta","addedAt":2,"priority":true}]}`,
+      now,
+    )!;
+    expect(findAccount(dup, "claude.Alpha")?.priority).toBe(true);
+    expect(findAccount(dup, "claude.Beta")?.priority).toBeUndefined();
   });
 });
 

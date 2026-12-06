@@ -9,7 +9,12 @@ import { useEffect, useState } from "react";
 
 import { usePreparedConnection } from "~/state/session";
 
-import type { AccountsResponse } from "./accountsView";
+import {
+  type AccountChangeResponse,
+  type AccountsResponse,
+  type AccountsView,
+  newestView,
+} from "./accountsView";
 import { CODEX_ACCOUNTS_ROUTE, type CodexAccountsResponse } from "./codexAccountsView";
 
 export const ACCOUNTS_ROUTE = "/api/lastdrop/accounts";
@@ -140,14 +145,34 @@ export function useLiveRoute<T>(
 export function useLimitNames(environmentId: EnvironmentId | null, active = true) {
   const claude = useRoute<AccountsResponse>(environmentId, ACCOUNTS_ROUTE, active);
   const codex = useRoute<CodexAccountsResponse>(environmentId, CODEX_ACCOUNTS_ROUTE, active);
+  const send = useRouteSender(environmentId);
+  const [changedClaude, setChangedClaude] = useState<
+    { readonly environmentId: EnvironmentId | null; readonly view: AccountsView } | undefined
+  >();
+  const claudeView = newestView(
+    claude.state === "loaded" && !("unavailable" in claude.response) ? claude.response : undefined,
+    changedClaude?.environmentId === environmentId ? changedClaude.view : undefined,
+  );
+  const setClaudePriority =
+    send === undefined
+      ? undefined
+      : async (key: string | null): Promise<string | undefined> => {
+          const result = await send<AccountChangeResponse>(ACCOUNTS_ROUTE, {
+            action: "setPriority",
+            key,
+          });
+          if (result.state === "failed") return result.message;
+          if (result.state === "loaded") {
+            setChangedClaude({ environmentId, view: result.response.view });
+          }
+          return undefined;
+        };
   return {
-    lastdrop:
-      claude.state === "loaded" && !("unavailable" in claude.response)
-        ? claude.response.accounts
-        : undefined,
+    lastdrop: claudeView?.accounts,
     lastdropCodex:
       codex.state === "loaded" && !("unavailable" in codex.response)
         ? codex.response.accounts
         : undefined,
+    setClaudePriority,
   };
 }

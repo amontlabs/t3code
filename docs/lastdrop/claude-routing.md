@@ -11,9 +11,10 @@ On each `open(threadId, options)`:
 
 - The thread's lineage comes from T3's projection (`ProjectionStoreV2.getThread`, `isDelegatedAppThread`). Both
   main threads (`pickForThread`) and delegated children (`pick`) exhaust any account below 100% (no threshold or
-  floor), prioritizing the account whose weekly (or model-scoped weekly) reset is closest, then closest 5-hour
-  session reset. On a reset tie, main threads take the most room in Pro-sized windows and delegated children take
-  the smallest plan with room (the parent's account counted as its own).
+  floor), preferring a user-selected priority account first while it has room, then the account whose weekly (or
+  model-scoped weekly) reset is closest, then closest 5-hour session reset. On a reset tie, main threads take
+  the most room in Pro-sized windows and delegated children take the smallest plan with room (the parent's
+  account counted as its own).
 - The candidates are the fork's Claude accounts (`~/.t3/lastdrop/accounts.json`) that are signed in here and usable
   (no sign-in needed), with their readings from `usage.json` (see "Usage"). An account whose passing errors outlasted every retry
   ("troubled", 10 minutes) stays a candidate: a warm thread there stays (and shows the error); it is only never

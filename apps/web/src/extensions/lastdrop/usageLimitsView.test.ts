@@ -105,6 +105,7 @@ describe("the usage limits list", () => {
           signIn: "ok",
           signInEndsSoon: false,
           nextFor: ["Threads", "Subagents"],
+          priority: true,
         },
         { key: "claude-3", name: "Max", signIn: "signedOut", signInEndsSoon: false, nextFor: [] },
       ],
@@ -128,6 +129,12 @@ describe("the usage limits list", () => {
     const work = claudeGroup?.entries[1];
     expect(work?.detail).toBe("b@example.com");
     expect(work?.nextFor).toEqual(["Threads", "Subagents"]);
+    expect(work?.priorityKey).toBe("claude-2");
+    expect(work?.priority).toBe(true);
+    expect(claudeGroup?.entries[2]?.priorityKey).toBe("claude-3");
+    expect(claudeGroup?.entries[2]?.priority).toBe(false);
+    expect(groups[1]?.entries[0]?.priorityKey).toBeUndefined();
+    expect(groups[1]?.entries[0]?.priority).toBe(false);
     expect(work?.main).toEqual([
       { id: "five_hour", label: "Session", leftPercent: 10, resets: null },
       { id: "seven_day", label: "Weekly", leftPercent: 75, resets: "Resets in 2h 30m" },
@@ -139,7 +146,7 @@ describe("the usage limits list", () => {
     // A signed-out account has no e-mail: its name comes by its key.
     expect(claudeGroup?.entries[2]?.notice).toBe("Needs sign-in.");
     expect(limitsSummary(groups)).toBe(
-      "claudeAgent: a@example.com: Weekly 50% left; Work (next for Threads, Subagents): Session 10% left, " +
+      "claudeAgent: a@example.com: Weekly 50% left; Work (priority; next for Threads, Subagents): Session 10% left, " +
         "Weekly 75% left, Weekly · Fable 40% left; Max: Needs sign-in. codex: Personal: Session 80% left; " +
         "Team: Needs sign-in. Z.ai: Z.ai: Session 96% left.",
     );
