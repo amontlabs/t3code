@@ -3624,7 +3624,9 @@ export const layerWithOptions = (
         },
         driver: ProviderDriverKind,
       ) =>
-        input.expectedDriver !== undefined && input.expectedDriver !== driver
+        input.expectedDriver !== undefined &&
+        input.expectedDriver !== driver &&
+        driver !== ProviderDriverKind.make("lastdropAgents") // lastdrop: FORK.md
           ? new ProviderSessionOpenError({
               instanceId: input.instanceId,
               providerSessionId: input.providerSessionId,

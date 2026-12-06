@@ -79,9 +79,9 @@ export const create: ProviderDriver<
         ),
       );
     },
-    textGeneration: (home, models) => {
+    textGeneration: (home, snapshot) => {
       const account = onAccountHome(config, processEnv, home);
-      return makeCodexTextGeneration(account.settings, account.environment, models).pipe(
+      return makeCodexTextGeneration(account.settings, account.environment, snapshot).pipe(
         Effect.provideContext(context),
       );
     },

@@ -251,7 +251,7 @@ describe("an MCP form's own scopes on Claude's approval card", () => {
     );
     assert.match(
       adapter,
-      /driver: CLAUDE_PROVIDER,\s+providerSessionId: input\.providerSessionId,[\s\S]{0,200}events: Stream\.fromEffectRepeat/u,
+      /driver: CLAUDE_PROVIDER,\s+providerSessionId: input\.providerSessionId,[\s\S]{0,400}events: Stream\.fromEffectRepeat/u,
     );
   });
 });

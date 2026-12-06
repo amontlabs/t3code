@@ -3,11 +3,12 @@
  * several Claude accounts are separate limits that lastdrop routes between, so a shared bar hides which one is
  * out. Same props as T3's `UsageLimitsPooled`.
  */
-import { collectExternalUsageLinks, type LimitPresentations } from "@t3tools/shared/usageLimits";
+import { collectExternalUsageLinks } from "@t3tools/shared/usageLimits";
 import { ExternalLinkIcon } from "lucide-react";
 
 import { providerClients } from "~/components/settings/providerDriverMeta";
 import { Button } from "~/components/ui/button";
+import type { UsageLimitsPooled } from "~/components/usage/UsageLimitsPooled";
 import { ensureLocalApi } from "~/localApi";
 import { usePrimaryEnvironmentId } from "~/state/environments";
 
@@ -19,10 +20,7 @@ import { limitGroups } from "./usageLimitsView";
 export function UsageLimitsByAccount({
   presentations,
   now,
-}: {
-  readonly presentations: LimitPresentations;
-  readonly now: number;
-}) {
+}: Parameters<typeof UsageLimitsPooled>[0]) {
   const [order, setOrder] = useLimitOrder();
   const names = useLimitNames(usePrimaryEnvironmentId());
   const groups = limitGroups({

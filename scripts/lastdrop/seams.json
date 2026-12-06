@@ -126,9 +126,13 @@
       "budget": 6,
       "why": "idle compaction for lastdrop agent threads"
     },
+    "apps/server/src/orchestration-v2/ProviderSessionManager.ts": {
+      "budget": 4,
+      "why": "allow lastdropAgents router adapter to reopen threads whose providerThread.driver is the inner native driver"
+    },
     "apps/server/src/provider/Drivers/AntigravityDriver.ts": {
       "budget": 4,
-      "why": "agy's raw tool calls for lastdrop's command answers; user MCP config and preserved profile settings"
+      "why": "agy's raw tool calls for lastdrop's command answers; preserved profile settings and userHome for MCP permissions"
     },
     "apps/server/src/orchestration-v2/Adapters/AntigravityAdapterV2.ts": {
       "budget": 8,

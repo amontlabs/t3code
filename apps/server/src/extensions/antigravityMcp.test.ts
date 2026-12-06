@@ -253,7 +253,6 @@ it.layer(NodeServices.layer)("withAntigravityMcpProfile", (it) => {
         geminiHome: path.resolve(profileDirectory),
         acpDirectory: path.resolve(acpDirectory),
         tokenPath: path.join(acpDirectory, "acp_token.json"),
-        tempDirectory: path.join(acpDirectory, "tmp"),
         browserCommand: "true",
       };
       const fakePrepare = (pauseAfterWrite: boolean) =>
@@ -310,16 +309,16 @@ it.layer(NodeServices.layer)("withAntigravityMcpProfile", (it) => {
           }),
         );
 
-        // Under VITEST (default test environment), leaves upstream behavior untouched.
+        // Under VITEST (default test environment), leaves upstream settings.json overwrite untouched.
         yield* prepareAntigravityProfile({ profileDirectory, userHome }).pipe(
           withAntigravityMcpProfileLive({ profileDirectory, userHome }),
         );
-        expect(yield* fs.exists(profileMcp)).toBe(false);
+        expect(yield* fs.readLink(profileMcp)).toBe(userMcp);
         expect(JSON.parse(yield* fs.readFileString(settingsPath))).toEqual({
           auth: { type: "oauth-personal" },
         });
 
-        // Outside VITEST, preserves non-auth settings and links mcp_config.json.
+        // Outside VITEST, preserves non-auth settings alongside upstream's mcp_config.json link.
         yield* fs.writeFileString(
           settingsPath,
           JSON.stringify({

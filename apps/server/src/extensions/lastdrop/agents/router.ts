@@ -596,7 +596,9 @@ export const makeRouterAdapter = (options: RouterOptions): Adapter => {
     const runtime: ProviderAdapterV2SessionRuntime = {
       ...inner,
       instanceId: outerId,
-      providerSession: toOuter(inner.providerSession),
+      get providerSession() {
+        return toOuter(inner.providerSession);
+      },
       events: mapEvents(inner.events, true),
       ...(inner.subscribeEvents === undefined
         ? {}

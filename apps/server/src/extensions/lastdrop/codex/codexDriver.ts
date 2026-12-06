@@ -3,12 +3,7 @@
  * `~/.codex` (Codex's own `codex login`) for the CLI-login instance's status and models, and runs its titles and
  * commit messages there; lastdrop's threads don't use that login. See docs/lastdrop/independence.md, item 5.
  */
-import {
-  CodexSettings,
-  ProviderDriverKind,
-  type ServerProvider,
-  type ServerProviderModel,
-} from "@t3tools/contracts";
+import { CodexSettings, ProviderDriverKind, type ServerProvider } from "@t3tools/contracts";
 import type { ProviderDriver, ProviderInstance } from "@t3tools/provider-core/server/driver";
 import type { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import type { ServerProviderDraft } from "@t3tools/provider-core/server/snapshotProbe";
@@ -68,7 +63,7 @@ export interface CodexAccountRunner {
   ) => Effect.Effect<ServerProvider["skills"] | undefined, ProviderDriverError>;
   readonly textGeneration: (
     home: string,
-    models: Effect.Effect<ReadonlyArray<ServerProviderModel>>,
+    snapshot: Effect.Effect<Pick<ServerProvider, "models" | "version" | "installedVersion">>,
   ) => Effect.Effect<ProviderTextGeneration>;
 }
 
@@ -111,7 +106,6 @@ export function insulateCodex(
         );
   const { snapshot, snapshotForCwd, textGeneration } = instance;
   const getSnapshot = Effect.flatMap(snapshot.getSnapshot, insulated);
-  const models = Effect.map(getSnapshot, (current) => current.models);
   // T3 runs these as `codex exec` in the instance's home, outside the client factory lastdrop wraps.
   const onAccount =
     <I, A, E>(run: (tg: ProviderTextGeneration) => (input: I) => Effect.Effect<A, E>) =>
@@ -119,7 +113,9 @@ export function insulateCodex(
       Effect.flatMap(pick, (account) =>
         account === undefined
           ? run(textGeneration)(input)
-          : Effect.flatMap(runner.textGeneration(account.home, models), (tg) => run(tg)(input)),
+          : Effect.flatMap(runner.textGeneration(account.home, getSnapshot), (tg) =>
+              run(tg)(input),
+            ),
       );
   return {
     ...instance,

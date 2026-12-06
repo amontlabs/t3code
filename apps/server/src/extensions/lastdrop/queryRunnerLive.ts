@@ -7,6 +7,7 @@ import type { ThreadRouter } from "@t3tools/lastdrop-node";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
+import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -31,7 +32,11 @@ const lineageReader = Effect.gen(function* () {
   const sql = yield* Effect.serviceOption(SqlClient.SqlClient);
   if (Option.isNone(sql)) return undefined;
   const context = yield* Layer.build(
-    ProjectionStoreV2.layer.pipe(Layer.provide(Layer.succeed(SqlClient.SqlClient, sql.value))),
+    ProjectionStoreV2.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(Layer.succeed(SqlClient.SqlClient, sql.value), Digest.layerWebCrypto),
+      ),
+    ),
   );
   const store = Context.get(context, ProjectionStoreV2.ProjectionStoreV2);
   return (threadId: string): Effect.Effect<ThreadLineage> =>

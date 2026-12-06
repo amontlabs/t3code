@@ -1,6 +1,5 @@
-// @effect-diagnostics nodeBuiltinImport:off - Effect's symlink has no type argument, and permissionDisposition is synchronous.
+// @effect-diagnostics nodeBuiltinImport:off - permissionDisposition is synchronous.
 import * as NodeFS from "node:fs";
-import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
@@ -21,29 +20,15 @@ import type * as EffectAcpSchema from "effect-acp/compat";
 import type { AntigravityProfile } from "../provider/antigravityAuthSupport.ts";
 
 const MCP_CONFIG_SEGMENTS = ["config", "mcp_config.json"] as const;
-const MCP_CONFIG_KEY = MCP_CONFIG_SEGMENTS.join("/");
-const MCP_COPY_MANIFEST = ".lastdrop-mcp-copy.json";
 const T3_OWNED_SETTINGS_KEYS = new Set(["auth", "gcp"]);
 
 const MAX_TRACKED_PROFILES = 64;
 const profileHomes = new Map<string, string>();
 const profileLocks = new Map<string, Semaphore.Semaphore>();
 
-const McpCopyManifestJson = Schema.fromJsonString(Schema.Record(Schema.String, Schema.String));
-const decodeMcpCopyManifest = Schema.decodeUnknownOption(McpCopyManifestJson);
-const encodeMcpCopyManifest = Schema.encodeSync(McpCopyManifestJson);
 const encodePrettyJsonObject = Schema.encodeEffect(
   Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown), { space: 2 }),
 );
-
-class AntigravityMcpLinkError extends Schema.TaggedError<AntigravityMcpLinkError>()(
-  "AntigravityMcpLinkError",
-  { link: Schema.String, cause: Schema.Defect() },
-) {
-  override get message(): string {
-    return `Could not link Antigravity MCP configuration at ${this.link}.`;
-  }
-}
 
 const semaphoreForProfile = (resolvedProfile: string): Semaphore.Semaphore => {
   const existing = profileLocks.get(resolvedProfile);
@@ -115,110 +100,6 @@ const restorePreservedSettings = Effect.fn("antigravityMcp.restorePreservedSetti
   );
 });
 
-const linkAntigravityMcpConfig = Effect.fn("antigravityMcp.linkMcpConfig")(function* (input: {
-  readonly profileDirectory: string;
-  readonly userHome: string;
-}): Effect.fn.Return<void, never, FileSystem.FileSystem | Path.Path> {
-  const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  const link = path.join(input.profileDirectory, ...MCP_CONFIG_SEGMENTS);
-  const target = path.join(input.userHome, ".gemini", ...MCP_CONFIG_SEGMENTS);
-  const resolvedTarget = path.resolve(target);
-  yield* Effect.gen(function* () {
-    if (!(yield* fs.exists(target))) {
-      const linked = yield* fs.readLink(link).pipe(
-        Effect.as(true),
-        Effect.orElseSucceed(() => false),
-      );
-      if (linked) yield* fs.remove(link);
-      return;
-    }
-    const existing = yield* fs.readLink(link).pipe(
-      Effect.map((value): { readonly _tag: "link"; readonly target: string } => ({
-        _tag: "link",
-        target: path.resolve(path.dirname(link), value),
-      })),
-      Effect.catchReason("PlatformError", "NotFound", () =>
-        Effect.succeed({ _tag: "missing" } as const),
-      ),
-      Effect.catch((error) =>
-        fs.stat(link).pipe(
-          Effect.flatMap((info) =>
-            info.type === "File" ? Effect.succeed({ _tag: "owned" } as const) : Effect.fail(error),
-          ),
-          Effect.mapError(() => error),
-        ),
-      ),
-    );
-    if (existing._tag === "owned") return;
-    if (existing._tag === "link" && existing.target === resolvedTarget) return;
-    if (existing._tag === "link") {
-      yield* fs.remove(link);
-    }
-    yield* fs.makeDirectory(path.dirname(link), { recursive: true });
-    yield* Effect.tryPromise({
-      try: () => NodeFSP.symlink(target, link, "file"),
-      catch: (cause) => new AntigravityMcpLinkError({ link, cause }),
-    });
-  }).pipe(
-    Effect.catch((error) =>
-      Effect.logWarning("Antigravity MCP configuration is not linked into the profile.", {
-        link,
-        target,
-        error,
-      }),
-    ),
-  );
-});
-
-const copyAntigravityMcpConfig = Effect.fn("antigravityMcp.copyMcpConfig")(function* (input: {
-  readonly profileDirectory: string;
-  readonly userHome: string;
-}): Effect.fn.Return<void, never, FileSystem.FileSystem | Path.Path> {
-  const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  const manifestPath = path.join(input.profileDirectory, MCP_COPY_MANIFEST);
-  const link = path.join(input.profileDirectory, ...MCP_CONFIG_SEGMENTS);
-  const target = path.join(input.userHome, ".gemini", ...MCP_CONFIG_SEGMENTS);
-  const readOptional = (file: string) =>
-    fs.readFileString(file).pipe(Effect.orElseSucceed((): string | undefined => undefined));
-  const manifestText = yield* readOptional(manifestPath);
-  const copies: Record<string, string> = {
-    ...Option.getOrElse(decodeMcpCopyManifest(manifestText), () => ({})),
-  };
-  yield* Effect.gen(function* () {
-    const current = yield* readOptional(link);
-    if (current !== undefined && current !== copies[MCP_CONFIG_KEY]) {
-      delete copies[MCP_CONFIG_KEY];
-      return;
-    }
-    const source = yield* readOptional(target);
-    if (source === undefined) {
-      if (current !== undefined) yield* fs.remove(link);
-      delete copies[MCP_CONFIG_KEY];
-      return;
-    }
-    yield* fs.makeDirectory(path.dirname(link), { recursive: true });
-    yield* fs.writeFileString(link, source);
-    copies[MCP_CONFIG_KEY] = source;
-  }).pipe(
-    Effect.catch((error) =>
-      Effect.logWarning("Antigravity MCP configuration is not copied into the profile.", {
-        link,
-        target,
-        error,
-      }),
-    ),
-  );
-  yield* fs
-    .writeFileString(manifestPath, encodeMcpCopyManifest(copies))
-    .pipe(
-      Effect.catch((error) =>
-        Effect.logWarning("Antigravity MCP copy record could not be written.", { error }),
-      ),
-    );
-});
-
 const runWithAntigravityMcpProfile = Effect.fn("antigravityMcp.withProfile")(function* <E, R>(
   input: { readonly profileDirectory: string; readonly userHome: string },
   prepare: Effect.Effect<AntigravityProfile, E, R>,
@@ -232,17 +113,6 @@ const runWithAntigravityMcpProfile = Effect.fn("antigravityMcp.withProfile")(fun
       const profile = yield* prepare;
       rememberProfileHome(profile.geminiHome, input.userHome);
       yield* restorePreservedSettings(path.join(profile.acpDirectory, "settings.json"), preserved);
-      if (profile.platform === "win32") {
-        yield* copyAntigravityMcpConfig({
-          profileDirectory: profile.geminiHome,
-          userHome: input.userHome,
-        });
-      } else {
-        yield* linkAntigravityMcpConfig({
-          profileDirectory: profile.geminiHome,
-          userHome: input.userHome,
-        });
-      }
       return profile;
     }),
   );
@@ -250,7 +120,7 @@ const runWithAntigravityMcpProfile = Effect.fn("antigravityMcp.withProfile")(fun
 
 /**
  * Wraps `prepareAntigravityProfile` to preserve non-auth keys in `<profile>/antigravity-acp/settings.json`
- * and link (or copy on Windows) `~/.gemini/config/mcp_config.json` into the profile.
+ * and remember `profileDirectory -> userHome` for `withMcpPermissions`.
  */
 export const withAntigravityMcpProfile =
   (input: { readonly profileDirectory: string; readonly userHome: string }) =>
@@ -266,7 +136,7 @@ const runWithAntigravityMcpProfileLive = Effect.fn("antigravityMcp.withProfileLi
   input: { readonly profileDirectory: string; readonly userHome: string },
   prepare: Effect.Effect<AntigravityProfile, E, R>,
 ): Effect.fn.Return<AntigravityProfile, E, R | FileSystem.FileSystem | Path.Path> {
-  // Not under vitest: T3's driver tests run against the real home and must not link ~/.gemini/config/mcp_config.json.
+  // Not under vitest: T3's driver tests pin upstream settings.json writes.
   const underTest = yield* Config.String("VITEST").pipe(
     Config.option,
     Effect.orElseSucceed(Option.none),

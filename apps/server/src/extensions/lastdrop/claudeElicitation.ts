@@ -187,6 +187,9 @@ export function makeElicitationChoices() {
         const { subscribeEvents } = runtime;
         return {
           ...runtime,
+          get providerSession() {
+            return runtime.providerSession;
+          },
           events: Stream.map(runtime.events, show),
           ...(subscribeEvents === undefined
             ? {}

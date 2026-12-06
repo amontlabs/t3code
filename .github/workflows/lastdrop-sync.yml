@@ -198,9 +198,10 @@ jobs:
         run: |
           set -euo pipefail
           # Git merges the lockfile's text without a conflict and can leave it broken, so start from upstream's.
-          git checkout "$BASE" -- pnpm-lock.yaml
+          # Write only the working tree (not the index) so an unchanged regeneration stays clean against HEAD.
+          git show "$BASE:pnpm-lock.yaml" > pnpm-lock.yaml
           vp install --lockfile-only --ignore-scripts
-          if ! git diff --quiet -- pnpm-lock.yaml; then
+          if ! git diff --quiet HEAD -- pnpm-lock.yaml; then
             git commit -m "lastdrop: lockfile for $TAG" -- pnpm-lock.yaml
           fi
 
@@ -291,6 +292,7 @@ jobs:
           PUSH_TOKEN: ${{ secrets.LASTDROP_SYNC_TOKEN }}
           GH_TOKEN: ${{ github.token }}
           MERGED: ${{ steps.merge.outcome == 'success' }}
+          CHECKS_FAILED: ${{ steps.checks.outcome == 'failure' || steps.recheck.outcome == 'failure' }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -uo pipefail
@@ -298,9 +300,15 @@ jobs:
           body="$RUNNER_TEMP/body.md"
           tail_of() { [[ -s "$1" ]] || return 0; { echo "<details><summary>$2</summary>"; echo; echo '```'; tail -c 8000 "$1"; echo '```'; echo '</details>'; echo; }; }
           if [[ "$MERGED" == true ]]; then
-            title="Sync to $TAG: checks failed"
+            if [[ "$CHECKS_FAILED" == true ]]; then
+              title="Sync to $TAG: checks failed"
+              summary="\`$TAG\` merged into \`lastdrop\`, but the checks failed even after Claude's attempt, so \`lastdrop\` was not moved."
+            else
+              title="Sync to $TAG: workflow failed"
+              summary="\`$TAG\` merged into \`lastdrop\`, but the sync workflow failed before checks completed, so \`lastdrop\` was not moved."
+            fi
             {
-              echo "\`$TAG\` merged into \`lastdrop\`, but the checks failed even after Claude's attempt, so \`lastdrop\` was not moved."
+              echo "$summary"
               echo
               echo "This branch is \`lastdrop\` with the merge. Fix it here (FORK.md, \"Resolving a sync\"), then merge this PR and push tag \`v${TAG#v}-ld.1\` to release."
             } > "$body"
