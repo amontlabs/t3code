@@ -56,9 +56,9 @@ export const layer = Layer.effectDiscard(
         ),
       usage: (instanceId) =>
         usableInstance(instanceId).pipe(Effect.map((usable) => usable?.snapshot.usageLimits)),
-      refreshUsage: (instanceId) =>
+      refreshUsage: (instanceId, options) =>
         instances.getInstance(instanceId).pipe(
-          Effect.flatMap((instance) => instance?.snapshot.refreshUsage ?? Effect.void),
+          Effect.flatMap((instance) => instance?.snapshot.refreshUsage?.(options) ?? Effect.void),
           Effect.ignore,
         ),
     });

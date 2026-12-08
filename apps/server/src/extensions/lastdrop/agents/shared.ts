@@ -39,8 +39,11 @@ export interface Targets {
   readonly usage: (
     instanceId: ProviderInstanceId,
   ) => Effect.Effect<ServerProviderUsageLimits | undefined>;
-  /** Asks the instance to read its usage limits again. */
-  readonly refreshUsage: (instanceId: ProviderInstanceId) => Effect.Effect<void>;
+  /** Asks the instance to read its usage limits again; `fresh` marks a user's refresh. */
+  readonly refreshUsage: (
+    instanceId: ProviderInstanceId,
+    options?: { readonly fresh?: boolean },
+  ) => Effect.Effect<void>;
 }
 
 let bound: Targets | undefined;
@@ -61,8 +64,8 @@ export const targets: Targets = {
   runtimeModes: (instanceId) =>
     bound === undefined ? Effect.undefined : bound.runtimeModes(instanceId),
   usage: (instanceId) => (bound === undefined ? Effect.undefined : bound.usage(instanceId)),
-  refreshUsage: (instanceId) =>
-    bound === undefined ? Effect.void : bound.refreshUsage(instanceId),
+  refreshUsage: (instanceId, options) =>
+    bound === undefined ? Effect.void : bound.refreshUsage(instanceId, options),
 };
 
 /**

@@ -38,9 +38,9 @@ export function conversationStatus(
   return { usedTokens: usage.usedTokens, maxTokens, usedPercent, cache };
 }
 
-/** Tokens as 58k or 1.2M. */
+/** Tokens as 58k or 1.2M; English, like the copy around it. */
 export function formatTokens(value: number): string {
-  return formatContextWindowTokens(value).replace(/m$/, "M");
+  return formatContextWindowTokens(value, "en").replace(/m$/, "M");
 }
 
 /** "Cache expires in 12 minutes, at 2:32 PM" or "Cache expired at 11:24 AM"; `at` is the formatted expiry. */

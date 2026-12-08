@@ -178,9 +178,14 @@ export const makeLastdropAgentsDriver = (
       resolveMaintenance: () => Effect.succeed(MAINTENANCE),
       getSnapshot: Ref.get(current),
       refresh: Effect.sync(source.reloadIfChanged).pipe(Effect.andThen(refresh)),
-      refreshUsage: Effect.suspend(() =>
-        Effect.forEach(chainInstances(), Shared.targets.refreshUsage, { discard: true }),
-      ),
+      refreshUsage: (options) =>
+        Effect.suspend(() =>
+          Effect.forEach(
+            chainInstances(),
+            (instanceId) => Shared.targets.refreshUsage(instanceId, options),
+            { discard: true },
+          ),
+        ),
       streamChanges: Stream.fromPubSub(changes),
       applyUsageLimits: () => Effect.void,
     };
