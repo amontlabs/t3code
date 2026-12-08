@@ -23,12 +23,17 @@ export * from "./threadRouter.ts";
 export {
   classifyResult,
   limitKind,
+  needsExactRule,
   parseClaudeResult,
+  redirects,
   RETRY_PROMPT,
   RetryMachine,
   retryDelayMs,
+  shellWords,
+  splitCommand,
   standardRetryPolicy,
   type ThreadIdentity,
+  unwrapCommand,
   userAuthOverride,
 } from "@t3tools/lastdrop-core";
 /** Usage shapes the server turns into T3's limit windows (`extensions/lastdrop/limitSources.ts`). */

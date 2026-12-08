@@ -444,7 +444,13 @@ it.layer(NodeServices.layer)("withMcpPermissions", (it) => {
         for (const call of [linearProxied, linearDirect]) {
           expect(decide(policy, call)).toBe("allow");
           expect(decide({ ...policy, approvalPolicy: "on-request" }, call)).toBe("ask");
-          expect(decide({ ...policy, runtimeMode: "approval-required" }, call)).toBe("ask");
+          expect(decide({ ...policy, runtimeMode: "approval-required" }, call)).toBe("allow");
+          expect(
+            decide(
+              { ...policy, runtimeMode: "approval-required", sandboxPolicy: { type: "readOnly" } },
+              call,
+            ),
+          ).toBe("ask");
           expect(decide({ ...policy, sandboxPolicy: { type: "readOnly" } }, call)).toBe("deny");
           expect(
             decide(

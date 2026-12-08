@@ -135,8 +135,8 @@
       "why": "agy's raw tool calls for lastdrop's command answers; preserved profile settings and userHome for MCP permissions"
     },
     "apps/server/src/orchestration-v2/Adapters/AntigravityAdapterV2.ts": {
-      "budget": 8,
-      "why": "an Antigravity session is given the repository's other worktrees and honors user mcp(...) permission rules"
+      "budget": 20,
+      "why": "an Antigravity session is given the repository's other worktrees, honors persisted permission rules, and offers scoped session and always-allow approval choices"
     },
     "apps/server/src/orchestration-v2/RestartContinuation.ts": {
       "budget": 2,

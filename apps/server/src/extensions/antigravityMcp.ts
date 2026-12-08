@@ -49,6 +49,15 @@ const rememberProfileHome = (resolvedProfile: string, userHome: string): void =>
   }
 };
 
+export const resolveAntigravityUserHomeForProfile = (
+  profileDirectory: string,
+): string | undefined => profileHomes.get(NodePath.resolve(profileDirectory));
+
+export const withAntigravityProfileSettingsLock =
+  (profileDirectory: string) =>
+  <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+    semaphoreForProfile(NodePath.resolve(profileDirectory)).withPermits(1)(effect);
+
 const parseJsonObject = (text: string): Record<string, unknown> | undefined => {
   try {
     return unknownRecord(JSON.parse(text));
@@ -111,7 +120,10 @@ const runWithAntigravityMcpProfile = Effect.fn("antigravityMcp.withProfile")(fun
     Effect.gen(function* () {
       const preserved = yield* readPreservedSettings(settingsPath);
       const profile = yield* prepare;
-      rememberProfileHome(profile.geminiHome, input.userHome);
+      rememberProfileHome(resolvedProfile, input.userHome);
+      if (profile.geminiHome !== resolvedProfile) {
+        rememberProfileHome(profile.geminiHome, input.userHome);
+      }
       yield* restorePreservedSettings(path.join(profile.acpDirectory, "settings.json"), preserved);
       return profile;
     }),
@@ -182,14 +194,14 @@ export function parseAntigravityMcpRule(raw: string): AntigravityMcpRule | undef
   return { kind: "tool", server, tool };
 }
 
-type AntigravityMcpTarget =
+export type AntigravityMcpTarget =
   | { readonly kind: "exact"; readonly server: string; readonly tool: string }
   | { readonly kind: "direct"; readonly rest: string };
 
 const PROXIED_MCP_TITLE = /^MCP Tool (?<tool>[A-Za-z0-9_.-]+)\??$/;
 const DIRECT_MCP_TITLE = /^Run mcp_(?<rest>[A-Za-z0-9_.-]+)\??$/;
 
-const extractAntigravityMcpTarget = (
+export const extractAntigravityMcpTarget = (
   request: EffectAcpSchema.RequestPermissionRequest,
   loadKnownServers: () => ReadonlyArray<string>,
 ): AntigravityMcpTarget | undefined => {
@@ -214,7 +226,7 @@ const extractAntigravityMcpTarget = (
   return { kind: "direct", rest };
 };
 
-const mcpRuleMatches = (rule: AntigravityMcpRule, target: AntigravityMcpTarget): boolean => {
+export const mcpRuleMatches = (rule: AntigravityMcpRule, target: AntigravityMcpTarget): boolean => {
   if (target.kind === "exact") {
     switch (rule.kind) {
       case "any":
@@ -297,9 +309,10 @@ export function loadAntigravityMcpPermissionRules(input: {
   return { allow, ask, deny };
 }
 
-const loadKnownMcpServers = (
-  profileDirectory: string,
+export const loadKnownMcpServers = (
+  profileDirectory: string | undefined,
   cwd: string | null,
+  userHome?: string,
 ): ReadonlyArray<string> => {
   const servers = new Set<string>();
   const collect = (filePath: string) => {
@@ -309,7 +322,12 @@ const loadKnownMcpServers = (
       if (MCP_IDENTIFIER.test(name)) servers.add(name);
     }
   };
-  collect(NodePath.join(profileDirectory, ...MCP_CONFIG_SEGMENTS));
+  if (profileDirectory !== undefined) {
+    collect(NodePath.join(profileDirectory, ...MCP_CONFIG_SEGMENTS));
+  }
+  if (userHome !== undefined) {
+    collect(NodePath.join(userHome, ".gemini", ...MCP_CONFIG_SEGMENTS));
+  }
   if (typeof cwd === "string" && cwd.trim().length > 0) {
     collect(NodePath.join(cwd, ".agents", "mcp_config.json"));
   }

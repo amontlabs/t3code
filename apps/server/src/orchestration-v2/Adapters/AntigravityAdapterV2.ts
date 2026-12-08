@@ -44,7 +44,10 @@ import {
 } from "../../provider/acp/AntigravityChildWork.ts";
 import { readAntigravityClientTextFile } from "../../provider/acp/AntigravityClientFiles.ts";
 import { findSiblingWorktrees, listedWorktrees } from "../../extensions/antigravityWorktrees.ts";
-import { withMcpPermissions } from "../../extensions/antigravityMcp.ts";
+import {
+  makeAntigravityApprovals,
+  withAntigravityPermissions,
+} from "../../extensions/antigravityApprovals.ts";
 import { watchAntigravityPromptOutcome } from "../../provider/acp/AntigravityTurnOutcome.ts";
 import {
   antigravityApprovalOptions,
@@ -347,7 +350,10 @@ export function makeAntigravityAcpAdapterFlavor(
           request,
         }),
     },
-    permissionDisposition: withMcpPermissions(antigravityPermissionDisposition, profileDirectory),
+    permissionDisposition: withAntigravityPermissions(
+      antigravityPermissionDisposition,
+      profileDirectory,
+    ),
     approvalOptions: antigravityApprovalOptions,
     extractPermissionQuestion: (request) => {
       const question = extractAntigravityUserInputQuestion(request);
@@ -420,13 +426,15 @@ export const makeAntigravityAdapterV2 = Effect.fn("makeAntigravityAdapterV2")(fu
     path: yield* Path.Path,
     host: yield* ProviderHost.ProviderHost,
   };
-  return yield* makeAcpAdapterV2({
+  const approvals = makeAntigravityApprovals(options.profileDirectory, services);
+  const adapter = yield* makeAcpAdapterV2({
     instanceId: options.instanceId,
-    flavor: makeAntigravityAcpAdapterFlavor({ ...options, ...services }),
+    flavor: approvals.wrapFlavor(makeAntigravityAcpAdapterFlavor({ ...options, ...services })),
     selfInvocation: options.selfInvocation,
     ...(options.nativeLogging === undefined ? {} : { nativeLogging: options.nativeLogging }),
     ...(options.continuationRequests === undefined
       ? {}
       : { continuationRequests: options.continuationRequests }),
   });
+  return approvals.wrapAdapter(adapter);
 });
