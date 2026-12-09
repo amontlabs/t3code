@@ -56,6 +56,12 @@ describe("the agents' room", () => {
         yield* room.out(CLAUDE),
         "has no account with room (main: week used up until 2026-11-17 13:00 UTC; claude-2: at its limit)",
       );
+      // While the pool already reports every account full, markOut leaves no separate hold behind:
+      // as soon as a reset passes, the entry comes back without waiting for a fresh read.
+      yield* room.markOut(CLAUDE, iso(T0 + 60 * MIN));
+      assert.deepEqual(marks.entries(), []);
+      pool = { full: undefined, roomReadAt: T0 - MIN };
+      assert.isUndefined(yield* room.out(CLAUDE));
 
       // A run ended at a limit although a reading showed room. The entry is out, but not until the reset one
       // account gave: a reading taken since that shows room brings it back...

@@ -25,7 +25,8 @@ export const wrapLive = <E, R>(
         wrapCodexClientFactory(inner, {
           ...live,
           // As for Claude: once T3 settles the run, the thread continues on `to` (moveContinuationLayer.ts).
-          onLimitMove: (move) => pendingContinuations.offer({ ...move, work: [] }),
+          onLimitMove: (move) =>
+            pendingContinuations.offer({ ...move, provider: "codex", work: [] }),
           onOpen: (threadId) => pendingContinuations.drop(threadId),
         }),
       );

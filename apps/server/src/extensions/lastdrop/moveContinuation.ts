@@ -170,6 +170,7 @@ export class CutWorkTracker {
 /** A thread the wrapper moved at a limit, waiting for T3 to settle its run. */
 export interface PendingContinuation {
   readonly threadId: string;
+  readonly provider?: "claude" | "codex" | undefined;
   readonly from: string;
   readonly to: string;
   readonly work: ReadonlyArray<CutWork>;
@@ -180,6 +181,11 @@ export const pendingContinuations = (() => {
   const pending = new Map<string, PendingContinuation>();
   return {
     offer: (entry: PendingContinuation) => void pending.set(entry.threadId, entry),
+    /** True while an in-pool account move is waiting for T3 to settle the run. */
+    has: (threadId: string, provider?: "claude" | "codex") => {
+      const entry = pending.get(threadId);
+      return entry !== undefined && (provider === undefined || entry.provider === provider);
+    },
     take: (threadId: string) => {
       const entry = pending.get(threadId);
       pending.delete(threadId);

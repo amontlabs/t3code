@@ -174,7 +174,13 @@ export const makeRoom = (
     }),
     markOut: Effect.fn("LastdropRoom.markOut")(function* (step, resetAt) {
       const at = now();
-      if ((yield* pooled(step)) !== null) {
+      const pool = yield* pooled(step);
+      if (pool !== null) {
+        // The pool already knows every account is full, so it carries the out state (and clears as soon as one resets).
+        if (pool.full !== undefined) {
+          marks.delete(stepKey(step));
+          return;
+        }
         marks.set(stepKey(step), { seenAt: at, until: at + POOL_OUT_MS });
         return;
       }

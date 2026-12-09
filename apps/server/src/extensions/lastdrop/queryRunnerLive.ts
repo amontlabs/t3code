@@ -113,7 +113,7 @@ const wrapRouting = <E, R>(
         hostEnvironment: yield* HostProcess.Environment,
         log,
         // After a move at a limit, the thread continues as after a restart (moveContinuationLayer.ts).
-        onLimitMove: (move) => pendingContinuations.offer(move),
+        onLimitMove: (move) => pendingContinuations.offer({ ...move, provider: "claude" }),
         onOpen: (threadId) => pendingContinuations.drop(threadId),
       });
     }),

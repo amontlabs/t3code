@@ -95,6 +95,11 @@ export interface RouterOptions {
   ) => Effect.Effect<ReadonlyArray<ServerProviderModel> | undefined>;
   /** Rules, judge and log for the approval requests lastdrop answers under `auto`. */
   readonly commandAnswers?: CommandAnswerServices;
+  /**
+   * True when the entry's account pool wrapper already queued a move to another account for this thread:
+   * leave the limit terminal to that continuation instead of marking the entry out or switching providers.
+   */
+  readonly accountMoving?: (threadId: ThreadId, step: AgentStep) => boolean;
 }
 
 /** Maps the runtime policy at the top of an adapter input to what the entry's instance needs. */
@@ -498,12 +503,15 @@ export const makeRouterAdapter = (options: RouterOptions): Adapter => {
         (quota === undefined && !isUsageLimit(step.provider, event.failure))
       )
         return [event];
+      const turn = turns.get(event.providerThreadId);
+      if (turn !== undefined && options.accountMoving?.(turn.threadId, step) === true) {
+        return [event];
+      }
       yield* options.room.markOut(step, event.failure.resetAt ?? quota?.resetAt);
       const other = yield* firstUsable(
         agent,
         agent.chain.map((_, index) => index).filter((index) => index !== session.index),
       );
-      const turn = turns.get(event.providerThreadId);
       // A session that already handed over was meant to be released; when it was not, the run
       // fails as T3's own (an error row, T3's limit recovery) rather than hand over in a loop.
       if (other === undefined || turn === undefined || handedOver) return [event];

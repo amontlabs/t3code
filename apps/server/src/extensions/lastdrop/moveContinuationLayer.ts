@@ -71,13 +71,19 @@ const continueAfter = Effect.fn("LastdropMoveContinuation.continueAfter")(functi
   yield* orchestrator.dispatch(continuationCommand(event, pending));
 });
 
+const TERMINAL = new Set(["completed", "failed", "interrupted", "cancelled"]);
+
 /** Runs for the server's life: once T3 settles a run the wrapper ended at a limit, continues the thread. */
 export const layer = Layer.effectDiscard(
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     yield* orchestrator.streamDomainEvents.pipe(
       Stream.runForEach((event) => {
-        if (event.type !== "run.updated" || event.payload.status !== "failed") return Effect.void;
+        if (event.type !== "run.updated" || !TERMINAL.has(event.payload.status)) return Effect.void;
+        if (event.payload.status !== "failed") {
+          pendingContinuations.drop(event.threadId);
+          return Effect.void;
+        }
         const pending = pendingContinuations.take(event.threadId);
         if (pending === undefined) return Effect.void;
         return continueAfter(event, pending).pipe(

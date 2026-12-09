@@ -21,6 +21,7 @@ import { makeManualOnlyProviderMaintenanceCapabilities } from "@t3tools/provider
 import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapshot";
 import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textGeneration";
 
+import { pendingContinuations } from "../moveContinuation.ts";
 import { agentModels, fallbackSignature, fallbackThreads } from "./catalog.ts";
 import { boundCatalogFiles, makeCatalogSource, type CatalogSource } from "./catalogSource.ts";
 import { ALL_RUNTIME_MODES } from "./permissions.ts";
@@ -198,6 +199,9 @@ export const makeLastdropAgentsDriver = (
       fallbacks: Shared.fallbacks,
       nativeEntries: Shared.nativeEntries,
       innerRuntimeModes: Shared.targets.runtimeModes,
+      accountMoving: (threadId, step) =>
+        (step.provider === "claude" || step.provider === "codex") &&
+        pendingContinuations.has(threadId, step.provider),
     });
     return {
       instanceId,

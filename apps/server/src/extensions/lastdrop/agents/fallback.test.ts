@@ -30,7 +30,10 @@ import * as EffectWorker from "../../../orchestration-v2/EffectWorker.ts";
 import * as Orchestrator from "../../../orchestration-v2/Orchestrator.ts";
 import * as ProviderAdapterRegistry from "../../../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "../../../orchestration-v2/testkit/ProviderReplayHarness.ts";
+import { CONTINUE_PROMPT } from "../../../orchestration-v2/RestartContinuation.ts";
 import * as SqlitePersistence from "../../../persistence/Sqlite.ts";
+import { pendingContinuations } from "../moveContinuation.ts";
+import * as MoveContinuation from "../moveContinuationLayer.ts";
 import type { AgentDefinition } from "./catalog.ts";
 import { CONTINUE_TEXT, holdId, INTERRUPTED_COMMAND_NOTE, runFallbackReactor } from "./fallback.ts";
 import { makeFallbackSignals, makeRoom } from "./room.ts";
@@ -525,5 +528,208 @@ describe("lastdrop fallback partway through a run", () => {
         );
       }),
     ),
+  );
+
+  it.live(
+    "leaves an in-pool account move to its own continuation without marking the entry out or switching providers",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const cwd = yield* checkpointWorkspace("lastdrop-pool-account-move");
+          const claudeCalls = yield* makeFakeCalls;
+          const codexCalls = yield* makeFakeCalls;
+          const BUILD_HARD: AgentDefinition = {
+            name: "build-hard",
+            description: "Hard implementation.",
+            enabled: true,
+            chain: [
+              { provider: "claude", instanceId: CLAUDE, providerLabel: "Claude", model: "opus" },
+              {
+                provider: "codex",
+                instanceId: CODEX,
+                providerLabel: "Codex",
+                model: "gpt-6.2-sol",
+              },
+            ],
+          };
+          const buildHardSelection: ModelSelection = { instanceId: LASTDROP, model: "build-hard" };
+          const claudeBase = makeFakeAdapter({
+            instanceId: CLAUDE,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            capabilities: ClaudeProviderCapabilitiesV2,
+            calls: claudeCalls,
+            failedRunOrdinals: new Set([1]),
+            failure: makeProviderFailure({
+              message: "Usage limit reached. Retry after 19:00 (Europe/Paris).",
+              class: "usage_limit",
+              code: "usage_limit",
+            }),
+          });
+          // Mimics queryRunnerLive: when run 1 hits an account limit and another account has room,
+          // it offers pendingContinuations right before the failed turn.terminal reaches the router.
+          const claude: typeof claudeBase = {
+            ...claudeBase,
+            openSession: (openInput) =>
+              claudeBase.openSession(openInput).pipe(
+                Effect.map((session) => ({
+                  ...session,
+                  startTurn: (turnInput) => {
+                    if (turnInput.runOrdinal === 1) {
+                      pendingContinuations.offer({
+                        threadId: turnInput.threadId,
+                        provider: "claude",
+                        from: "claude-2",
+                        to: "main",
+                        work: [],
+                      });
+                    }
+                    return session.startTurn(turnInput);
+                  },
+                })),
+              ),
+          };
+          const codex = makeFakeAdapter({
+            instanceId: CODEX,
+            driver: ProviderDriverKind.make("codex"),
+            capabilities: CodexProviderCapabilitiesV2,
+            calls: codexCalls,
+          });
+          let refreshes = 0;
+          const now = Date.UTC(2026, 11, 9, 15, 51);
+          const room = makeRoom(() => now, undefined, {
+            pool: (step) =>
+              step.provider === "claude"
+                ? {
+                    // Another account (`main`) still has room, read before the limit.
+                    room: () => Effect.succeed({ full: undefined, roomReadAt: now - 60_000 }),
+                    // Simulates REFRESH_EVERY_MS throttling: refresh leaves roomReadAt unchanged.
+                    refresh: Effect.sync(() => {
+                      refreshes += 1;
+                    }),
+                  }
+                : undefined,
+          });
+          const signals = makeFallbackSignals();
+          const lastdrop = makeRouterAdapter({
+            instanceId: LASTDROP,
+            agents: () => [BUILD_HARD],
+            resolveTarget: (id) =>
+              Effect.succeed(id === CLAUDE ? claude : id === CODEX ? codex : undefined),
+            room,
+            fallbacks: signals,
+            accountMoving: (id, step) =>
+              (step.provider === "claude" || step.provider === "codex") &&
+              pendingContinuations.has(id, step.provider),
+          });
+          const registry = ProviderAdapterRegistry.layerFromAdapters([claude, codex, lastdrop]);
+
+          yield* Effect.gen(function* () {
+            yield* Layer.build(MoveContinuation.layer);
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+            yield* Effect.forkScoped(runFallbackReactor(signals));
+
+            const runThread = (id: ThreadId, key: string) =>
+              Effect.gen(function* () {
+                const settled = (ordinal: number) =>
+                  orchestrator.streamStoredEvents.pipe(
+                    Stream.filter(
+                      ({ event }) =>
+                        event.type === "run.updated" &&
+                        event.threadId === id &&
+                        event.payload.ordinal === ordinal &&
+                        (event.payload.status === "completed" ||
+                          event.payload.status === "failed" ||
+                          event.payload.status === "cancelled"),
+                    ),
+                    Stream.runHead,
+                    Effect.andThen(worker.drain()),
+                  );
+                yield* orchestrator.dispatch({
+                  type: "thread.create",
+                  commandId: CommandId.make(`create:${key}`),
+                  threadId: id,
+                  projectId,
+                  createdBy: "user",
+                  creationSource: "web",
+                  title: key,
+                  modelSelection: buildHardSelection,
+                  runtimeMode: "full-access",
+                  interactionMode: "default",
+                  branch: null,
+                  worktreePath: null,
+                });
+                yield* orchestrator.dispatch({
+                  type: "message.dispatch",
+                  commandId: CommandId.make(`first:${key}`),
+                  messageId: MessageId.make(`first:${key}`),
+                  threadId: id,
+                  text: "Continue the build",
+                  attachments: [],
+                  modelSelection: buildHardSelection,
+                  dispatchMode: { type: "start_immediately" },
+                  createdBy: "user",
+                  creationSource: "web",
+                });
+                yield* settled(1);
+                yield* settled(2);
+                return yield* orchestrator.getThreadProjection(id);
+              });
+
+            // 1. Even with Codex available, an in-pool Claude account move stays on Claude · opus.
+            const withFallback = yield* runThread(
+              ThreadId.make("thread:pool-move-with-fallback"),
+              "with-fallback",
+            );
+            assert.deepEqual(
+              withFallback.runs.map((run) => [run.ordinal, run.status]),
+              [
+                [1, "failed"],
+                [2, "completed"],
+              ],
+            );
+            assert.isEmpty(yield* Ref.get(codexCalls.turns));
+            assert.isUndefined(yield* room.out(BUILD_HARD.chain[0]!));
+
+            // 2. With Codex out too, the immediate continuation still opens on Claude · opus without
+            // needing a room refresh (the exact failure when refresh is within its 2-minute throttle).
+            yield* room.markOut(BUILD_HARD.chain[1]!, "2099-01-01T00:00:00.000Z");
+            const withoutFallback = yield* runThread(
+              ThreadId.make("thread:pool-move-without-fallback"),
+              "without-fallback",
+            );
+            assert.deepEqual(
+              withoutFallback.runs.map((run) => [run.ordinal, run.status]),
+              [
+                [1, "failed"],
+                [2, "completed"],
+              ],
+            );
+            assert.equal(refreshes, 0);
+            assert.isUndefined(yield* room.out(BUILD_HARD.chain[0]!));
+            const claudeTurns = yield* Ref.get(claudeCalls.turns);
+            assert.equal(claudeTurns.length, 4);
+            assert.equal(claudeTurns[1]!.text, CONTINUE_PROMPT);
+            assert.equal(claudeTurns[3]!.text, CONTINUE_PROMPT);
+          }).pipe(
+            Effect.provide(
+              Layer.merge(
+                ProviderReplayHarness.layerWithRegistry(
+                  {
+                    name: "lastdrop-pool-account-move",
+                    runtimePolicyOverride: {
+                      cwd,
+                      approvalPolicy: "never",
+                      sandboxPolicy: { type: "readOnly" },
+                    },
+                  },
+                  registry,
+                ),
+                EffectOutbox.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
+              ),
+            ),
+          );
+        }),
+      ),
   );
 });
