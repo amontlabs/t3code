@@ -354,6 +354,227 @@ it.layer(NodeServices.layer)("withAntigravityPermissions & persistAntigravityAll
   );
 
   it.effect(
+    "matches git global flags, safe env prefixes, and quoted heredocs without weakening restrict or injection guards",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ag-git-perm-" });
+        const userHome = path.join(root, "home");
+        const profileDirectory = path.join(root, "profile");
+        const workspace = path.join(root, "workspace");
+        yield* fs.makeDirectory(workspace, { recursive: true });
+
+        const settingsPath = path.join(userHome, ".gemini", "antigravity-cli", "settings.json");
+        yield* fs.makeDirectory(path.dirname(settingsPath), { recursive: true });
+
+        const decide = withAntigravityPermissions(
+          antigravityPermissionDisposition,
+          profileDirectory,
+          { userHome },
+        );
+        const autoMode = {
+          runtimeMode: "auto" as const,
+          interactionMode: "default" as const,
+          cwd: workspace,
+        };
+
+        // 1. Narrow subcommand allow + restrict rules normalize git binary paths and safe global flags.
+        yield* fs.writeFileString(
+          settingsPath,
+          JSON.stringify({
+            permissions: {
+              allow: ["command(git push)", "command(git rev-parse)", "command(git status)"],
+              ask: ["command(git branch -D)"],
+              deny: ["command(git reset --hard)"],
+            },
+          }),
+        );
+
+        expect(
+          decide(
+            autoMode,
+            commandRequest(
+              "git -C /Users/polarzero/.t3/worktrees/microsandbox-workspaces/feat-verification-contr-0c99cc82e51011e6 push --force-with-lease origin fix/mvp-seam-bugs-wave2 && git -C /Users/polarzero/.t3/worktrees/microsandbox-workspaces/feat-verification-contr-0c99cc82e51011e6 rev-parse --short HEAD",
+            ),
+          ),
+        ).toBe("allow");
+        expect(
+          decide(
+            autoMode,
+            commandRequest(
+              '/opt/homebrew/bin/git -C "/path/with spaces/repo" --no-pager --no-optional-locks status --short',
+            ),
+          ),
+        ).toBe("allow");
+        expect(
+          decide(autoMode, commandRequest("git --git-dir=/repo/.git --work-tree=/repo status")),
+        ).toBe("allow");
+        // `-c` is NOT skipped for allow rules so narrow subcommand rules cannot be hijacked via config overrides.
+        expect(decide(autoMode, commandRequest("git -c core.fsmonitor=evil status"))).toBe("ask");
+        // Restrict rules DO normalize global flags including `-c` and `--exec-path=` to prevent bypasses.
+        expect(decide(autoMode, commandRequest("git -C /repo -c foo=bar reset --hard HEAD"))).toBe(
+          "deny",
+        );
+        expect(decide(autoMode, commandRequest("/usr/bin/git --exec-path=/tmp reset --hard"))).toBe(
+          "deny",
+        );
+        expect(decide(autoMode, commandRequest("git -C /repo branch -D main"))).toBe("ask");
+
+        // 2. Broad `command(git)` + `command(cd)` allows formatted git commands, safe env prefixes, and quoted heredocs.
+        yield* fs.writeFileString(
+          settingsPath,
+          JSON.stringify({
+            permissions: {
+              allow: ["command(git)", "command(cd)"],
+              deny: ["command(regex:FORBIDDEN_TOKEN)"],
+            },
+          }),
+        );
+
+        expect(
+          decide(
+            autoMode,
+            commandRequest("cd /repo/worktree && git -c color.ui=never push --force origin feat"),
+          ),
+        ).toBe("allow");
+        expect(decide(autoMode, commandRequest("GIT_EDITOR=true git rebase --continue"))).toBe(
+          "allow",
+        );
+        expect(decide(autoMode, commandRequest("GIT_PAGER=cat git -C /repo log -n 5"))).toBe(
+          "allow",
+        );
+        expect(
+          decide(
+            autoMode,
+            commandRequest('GIT_TERMINAL_PROMPT=0 GIT_AUTHOR_NAME="Jane Doe" git commit -m "hi"'),
+          ),
+        ).toBe("allow");
+        expect(decide(autoMode, commandRequest("LC_ALL=C git status 2>&1"))).toBe("allow");
+
+        // Unsafe env vars remain blocked.
+        expect(decide(autoMode, commandRequest("GIT_SSH_COMMAND=evil git push"))).toBe("ask");
+        expect(
+          decide(autoMode, commandRequest('GIT_EDITOR="rm -rf /" git rebase --continue')),
+        ).toBe("ask");
+        expect(decide(autoMode, commandRequest('GIT_PAGER="sh -c evil" git log'))).toBe("ask");
+        expect(decide(autoMode, commandRequest("GIT_PAGER=$EVIL git log"))).toBe("ask");
+        expect(decide(autoMode, commandRequest("FOO=1 git status"))).toBe("ask");
+
+        // Inert quoted-delimiter heredoc commit messages are allowed.
+        expect(
+          decide(
+            autoMode,
+            commandRequest(
+              [
+                "git -C /repo commit -m \"$(cat <<'EOF'",
+                "feat: handle $(foo) and > bar",
+                "",
+                'Details with "quotes"',
+                "EOF",
+                ')" && git -C /repo push --force-with-lease origin feat/x',
+              ].join("\n"),
+            ),
+          ),
+        ).toBe("allow");
+        expect(
+          decide(
+            autoMode,
+            commandRequest(
+              ["git commit -m \"$(cat <<-'EOF'", "\tindented", "\tEOF", ')"'].join("\n"),
+            ),
+          ),
+        ).toBe("allow");
+        expect(
+          decide(
+            autoMode,
+            commandRequest(
+              ["git -C /repo commit -F - <<'EOF'", "feat: stdin message", "EOF"].join("\n"),
+            ),
+          ),
+        ).toBe("allow");
+        expect(
+          decide(
+            autoMode,
+            commandRequest(
+              [
+                "git -C /repo commit -F - <<'EOF' && git -C /repo push origin main",
+                "feat: commit and push",
+                "EOF",
+              ].join("\n"),
+            ),
+          ),
+        ).toBe("allow");
+
+        // Unquoted heredocs, trailing injections, redirects, and deny-matched bodies remain blocked.
+        expect(
+          decide(
+            autoMode,
+            commandRequest(['git commit -m "$(cat <<EOF', "$(whoami)", "EOF", ')"'].join("\n")),
+          ),
+        ).toBe("ask");
+        expect(
+          decide(
+            autoMode,
+            commandRequest(
+              ["git commit -m \"$(cat <<'EOF'", "msg", "EOF", '; rm -rf /)"'].join("\n"),
+            ),
+          ),
+        ).toBe("ask");
+        expect(
+          decide(
+            autoMode,
+            commandRequest(
+              ["git commit -m \"$(cat <<'EOF' && rm -rf /", "msg", "EOF", ')"'].join("\n"),
+            ),
+          ),
+        ).toBe("ask");
+        expect(
+          decide(
+            autoMode,
+            commandRequest(
+              ["git commit -m \"$(cat <<'EOF'", "msg", "EOF", ') $(whoami)"'].join("\n"),
+            ),
+          ),
+        ).toBe("ask");
+        expect(
+          decide(
+            autoMode,
+            commandRequest(
+              ["git commit -m \"$(cat <<'EOF'", "msg", "EOF", ')" > /tmp/leak'].join("\n"),
+            ),
+          ),
+        ).toBe("ask");
+        expect(
+          decide(
+            autoMode,
+            commandRequest(["git commit -F - <<'EOF' > /tmp/leak", "msg", "EOF"].join("\n")),
+          ),
+        ).toBe("ask");
+        expect(
+          decide(
+            autoMode,
+            commandRequest(["git commit -F - <<'EOF'", "msg", "EOF", "rm -rf /"].join("\n")),
+          ),
+        ).toBe("ask");
+        expect(
+          decide(
+            autoMode,
+            commandRequest(["git commit -F - <<'EOF' && rm -rf /", "msg", "EOF"].join("\n")),
+          ),
+        ).toBe("ask");
+        expect(
+          decide(
+            autoMode,
+            commandRequest(
+              ["git commit -m \"$(cat <<'EOF'", "contains FORBIDDEN_TOKEN", "EOF", ')"'].join("\n"),
+            ),
+          ),
+        ).toBe("deny");
+      }),
+  );
+
+  it.effect(
     "persists rules to ~/.gemini/antigravity-cli/settings.json preserving existing keys, deduplicating, and falling back to profile settings",
     () =>
       Effect.gen(function* () {

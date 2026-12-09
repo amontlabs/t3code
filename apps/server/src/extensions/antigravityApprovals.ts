@@ -294,7 +294,343 @@ const matchesGlobCommand = (pattern: string, command: string): boolean => {
 const matchesPrefixCommand = (prefix: string, command: string): boolean =>
   command === prefix || command.startsWith(`${prefix} `) || command.startsWith(`${prefix}\t`);
 
-const commandRuleMatchesPiece = (
+const KNOWN_GIT_BINARIES = new Set([
+  "git",
+  "/usr/bin/git",
+  "/usr/local/bin/git",
+  "/opt/homebrew/bin/git",
+  "/Library/Developer/CommandLineTools/usr/bin/git",
+  "/Applications/Xcode.app/Contents/Developer/usr/bin/git",
+]);
+
+const GIT_GLOBAL_NO_ARG_FLAGS = new Set([
+  "-p",
+  "--paginate",
+  "-P",
+  "--no-pager",
+  "--no-replace-objects",
+  "--no-lazy-fetch",
+  "--bare",
+  "--literal-pathspecs",
+  "--glob-pathspecs",
+  "--noglob-pathspecs",
+  "--icase-pathspecs",
+  "--no-optional-locks",
+]);
+
+const GIT_GLOBAL_VALUE_FLAGS = new Set(["-C", "--git-dir", "--work-tree", "--namespace"]);
+const GIT_RESTRICT_EXTRA_VALUE_FLAGS = new Set(["-c", "--config-env"]);
+
+const SAFE_GENERAL_ENV_VARS = new Set([
+  "LC_ALL",
+  "LC_CTYPE",
+  "LANG",
+  "LANGUAGE",
+  "NO_COLOR",
+  "CLICOLOR",
+  "CLICOLOR_FORCE",
+  "FORCE_COLOR",
+  "COLORTERM",
+  "TERM",
+  "TZ",
+  "COLUMNS",
+  "LINES",
+]);
+
+const SAFE_GIT_ENV_VARS = new Set([
+  "GIT_TERMINAL_PROMPT",
+  "GIT_MERGE_AUTOEDIT",
+  "GIT_OPTIONAL_LOCKS",
+  "GIT_NO_REPLACE_OBJECTS",
+  "GIT_CONFIG_NOSYSTEM",
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_AUTHOR_NAME",
+  "GIT_AUTHOR_EMAIL",
+  "GIT_AUTHOR_DATE",
+  "GIT_COMMITTER_NAME",
+  "GIT_COMMITTER_EMAIL",
+  "GIT_COMMITTER_DATE",
+]);
+
+const SAFE_NOOP_EDITOR_VALUES = new Set(["true", ":"]);
+const SAFE_NOOP_PAGER_VALUES = new Set(["", "cat", "true", ":"]);
+const ENV_ASSIGNMENT = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/s;
+
+const CAT_HEREDOC_HEADER =
+  /^[ \t]*cat[ \t]+<<(-?)[ \t]*(?:'([A-Za-z_][A-Za-z0-9_-]*)'|"([A-Za-z_][A-Za-z0-9_-]*)"|\\([A-Za-z_][A-Za-z0-9_-]*))[ \t]*\n/;
+const STANDALONE_HEREDOC_REDIRECT =
+  /^<<(-?)[ \t]*(?:'([A-Za-z_][A-Za-z0-9_-]*)'|"([A-Za-z_][A-Za-z0-9_-]*)"|\\([A-Za-z_][A-Za-z0-9_-]*))(?=[ \t\n;|&]|$)/;
+
+const isGitBinaryToken = (token: string): boolean => KNOWN_GIT_BINARIES.has(token);
+
+/**
+ * Normalizes known git binary paths and global flags before the subcommand so rules like
+ * `command(git push)` match `git -C /worktree push ...` and restrict rules catch `-c`/`--exec-path` too.
+ */
+const normalizeGitCommand = (piece: string, mode: "allow" | "restrict"): string | undefined => {
+  const words = shellWords(piece);
+  const first = words[0];
+  if (first === undefined || !isGitBinaryToken(first.text)) return undefined;
+  let index = 1;
+  while (index < words.length) {
+    const word = words[index]!.text;
+    if (word === "--") break;
+    if (GIT_GLOBAL_NO_ARG_FLAGS.has(word)) {
+      index += 1;
+      continue;
+    }
+    if (word.startsWith("-C") && word.length > 2) {
+      index += 1;
+      continue;
+    }
+    if (mode === "restrict" && word.startsWith("-c") && word.length > 2) {
+      index += 1;
+      continue;
+    }
+    const eq = word.indexOf("=");
+    if (eq > 0) {
+      const flag = word.slice(0, eq);
+      if (
+        GIT_GLOBAL_VALUE_FLAGS.has(flag) ||
+        (mode === "restrict" &&
+          (GIT_RESTRICT_EXTRA_VALUE_FLAGS.has(flag) || flag === "--exec-path"))
+      ) {
+        index += 1;
+        continue;
+      }
+      break;
+    }
+    if (
+      (GIT_GLOBAL_VALUE_FLAGS.has(word) ||
+        (mode === "restrict" && GIT_RESTRICT_EXTRA_VALUE_FLAGS.has(word))) &&
+      index + 1 < words.length
+    ) {
+      index += 2;
+      continue;
+    }
+    break;
+  }
+  const rest = index < words.length ? piece.slice(words[index]!.start).trim() : "";
+  const normalized = rest.length > 0 ? `git ${rest}` : "git";
+  return normalized === piece ? undefined : normalized;
+};
+
+const decodeSafeEnvValue = (raw: string): string | undefined => {
+  if (raw.length === 0) return "";
+  if (raw.startsWith("'") && raw.endsWith("'") && raw.length >= 2) {
+    const inner = raw.slice(1, -1);
+    return inner.includes("'") ? undefined : inner;
+  }
+  if (raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2) {
+    const inner = raw.slice(1, -1);
+    return /[`$"\\]/.test(inner) ? undefined : inner;
+  }
+  return /[\s'"`$&;|<>()\\*?[\]{}~!#]/.test(raw) ? undefined : raw;
+};
+
+const isSafeEnvAssignment = (name: string, value: string, isGit: boolean): boolean => {
+  if (SAFE_GENERAL_ENV_VARS.has(name)) return true;
+  if (name === "PAGER" || (isGit && name === "GIT_PAGER")) {
+    return SAFE_NOOP_PAGER_VALUES.has(value);
+  }
+  if (
+    (isGit && (name === "GIT_EDITOR" || name === "GIT_SEQUENCE_EDITOR")) ||
+    name === "EDITOR" ||
+    name === "VISUAL"
+  ) {
+    return SAFE_NOOP_EDITOR_VALUES.has(value);
+  }
+  return isGit && SAFE_GIT_ENV_VARS.has(name);
+};
+
+const unwrapAllowCommand = (part: string): { readonly text: string; readonly blocked: boolean } => {
+  const words = shellWords(part);
+  const assignments: Array<{ readonly name: string; readonly value: string }> = [];
+  let index = 0;
+  while (index < words.length) {
+    const match = ENV_ASSIGNMENT.exec(words[index]!.text);
+    if (match === null) break;
+    const decoded = decodeSafeEnvValue(match[2]!);
+    if (decoded === undefined) return { text: "", blocked: true };
+    assignments.push({ name: match[1]!, value: decoded });
+    index += 1;
+  }
+  if (assignments.length === 0) return unwrapCommand(part, true);
+  if (index >= words.length) return { text: "", blocked: true };
+  const rest = part.slice(words[index]!.start).trim();
+  const unwrapped = unwrapCommand(rest, true);
+  if (unwrapped.blocked || unwrapped.text.length === 0) {
+    return { text: unwrapped.text, blocked: true };
+  }
+  const restFirst = shellWords(unwrapped.text)[0]?.text;
+  const isGit = restFirst !== undefined && isGitBinaryToken(restFirst);
+  if (!assignments.every((entry) => isSafeEnvAssignment(entry.name, entry.value, isGit))) {
+    return { text: unwrapped.text, blocked: true };
+  }
+  return unwrapped;
+};
+
+const findHeredocEnd = (
+  command: string,
+  bodyStart: number,
+  delimiter: string,
+  stripTabs: boolean,
+): { readonly afterDelimiterLine: number; readonly endedWithNewline: boolean } | undefined => {
+  let pos = bodyStart;
+  while (pos <= command.length) {
+    const nl = command.indexOf("\n", pos);
+    const lineEnd = nl === -1 ? command.length : nl;
+    const rawLine = command.slice(pos, lineEnd);
+    const candidate = stripTabs ? rawLine.replace(/^\t+/, "") : rawLine;
+    if (candidate === delimiter) {
+      return {
+        afterDelimiterLine: nl === -1 ? command.length : nl + 1,
+        endedWithNewline: nl !== -1,
+      };
+    }
+    if (nl === -1) return undefined;
+    pos = nl + 1;
+  }
+  return undefined;
+};
+
+const consumeQuotedCatHeredocSubstitution = (
+  command: string,
+  start: number,
+): number | undefined => {
+  const header = CAT_HEREDOC_HEADER.exec(command.slice(start + 2));
+  if (header === null) return undefined;
+  const stripTabs = header[1] === "-";
+  const delimiter = header[2] ?? header[3] ?? header[4]!;
+  const bodyStart = start + 2 + header[0].length;
+  const end = findHeredocEnd(command, bodyStart, delimiter, stripTabs);
+  if (end === undefined || !end.endedWithNewline) return undefined;
+  let pos = end.afterDelimiterLine;
+  while (
+    pos < command.length &&
+    (command[pos] === " " || command[pos] === "\t" || command[pos] === "\n")
+  ) {
+    pos += 1;
+  }
+  return command[pos] === ")" ? pos + 1 : undefined;
+};
+
+const isSimpleHeaderTail = (text: string): boolean => {
+  let single = false;
+  let double = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (single) {
+      if (ch === "'") single = false;
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (double) {
+      if (ch === '"') double = false;
+      continue;
+    }
+    if (ch === "'") single = true;
+    else if (ch === '"') double = true;
+    else if (ch === "<" && text[i + 1] === "<") return false;
+  }
+  return !single && !double && !escaped;
+};
+
+/**
+ * Strips inert quoted-delimiter heredocs (`"$(cat <<'EOF'\n...\nEOF\n)"` and `<<'EOF'\n...\nEOF`)
+ * before strict splitting so multiline git commit/tag messages still evaluate against allow rules.
+ */
+const sanitizeSafeHeredocs = (command: string): string => {
+  if (!command.includes("<<")) return command;
+  let out = "";
+  let single = false;
+  let double = false;
+  let i = 0;
+  while (i < command.length) {
+    const ch = command[i]!;
+    if (single) {
+      out += ch;
+      if (ch === "'") single = false;
+      i += 1;
+      continue;
+    }
+    if (ch === "\\") {
+      out += command.slice(i, i + 2);
+      i += Math.min(2, command.length - i);
+      continue;
+    }
+    if (double) {
+      if (ch === '"') {
+        double = false;
+        out += ch;
+        i += 1;
+        continue;
+      }
+      if (ch === "$" && command[i + 1] === "(") {
+        const end = consumeQuotedCatHeredocSubstitution(command, i);
+        if (end !== undefined) {
+          out += "heredoc";
+          i = end;
+          continue;
+        }
+      }
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === "'") {
+      single = true;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      double = true;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (
+      ch === "<" &&
+      command[i + 1] === "<" &&
+      command[i + 2] !== "<" &&
+      (i === 0 || /[ \t\n;|&(]/.test(command[i - 1]!))
+    ) {
+      const match = STANDALONE_HEREDOC_REDIRECT.exec(command.slice(i));
+      if (match !== null) {
+        const lineEnd = command.indexOf("\n", i + match[0].length);
+        if (lineEnd !== -1) {
+          const restOfLine = command.slice(i + match[0].length, lineEnd);
+          if (isSimpleHeaderTail(restOfLine)) {
+            const stripTabs = match[1] === "-";
+            const delimiter = match[2] ?? match[3] ?? match[4]!;
+            const end = findHeredocEnd(command, lineEnd + 1, delimiter, stripTabs);
+            if (end !== undefined) {
+              out += ` ${restOfLine}${end.endedWithNewline ? "\n" : ""}`;
+              i = end.afterDelimiterLine;
+              continue;
+            }
+          }
+        }
+      }
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+};
+
+const commandRuleMatchesSinglePiece = (
   rule: AntigravityCommandRule,
   piece: string,
   mode: "allow" | "restrict",
@@ -311,6 +647,17 @@ const commandRuleMatchesPiece = (
     case "regex":
       return mode === "allow" ? rule.fullRegex.test(piece) : rule.partialRegex.test(piece);
   }
+};
+
+const commandRuleMatchesPiece = (
+  rule: AntigravityCommandRule,
+  piece: string,
+  mode: "allow" | "restrict",
+): boolean => {
+  if (commandRuleMatchesSinglePiece(rule, piece, mode)) return true;
+  if (rule.kind === "exact") return false;
+  const normalizedGit = normalizeGitCommand(piece, mode);
+  return normalizedGit !== undefined && commandRuleMatchesSinglePiece(rule, normalizedGit, mode);
 };
 
 const looseCommandPieces = (command: string): ReadonlyArray<string> => {
@@ -340,10 +687,10 @@ const commandAllowMatches = (
   // Exact literal rules match only that exact command string (safe even for compound/exact commands).
   if (rules.some((rule) => rule.kind === "exact" && rule.command === command)) return true;
   if (command.includes("\r")) return false;
-  const parts = splitCommand(command, false);
+  const parts = splitCommand(sanitizeSafeHeredocs(command), false);
   if (parts === undefined || parts.length === 0) return false;
   for (const part of parts) {
-    const unwrapped = unwrapCommand(part, true);
+    const unwrapped = unwrapAllowCommand(part);
     if (unwrapped.blocked || redirects(unwrapped.text)) return false;
     const exactOnly = needsExactRule(unwrapped.text);
     const matched = rules.some((rule) =>
