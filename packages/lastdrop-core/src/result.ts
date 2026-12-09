@@ -53,14 +53,48 @@ export function modelUnavailable(text: string): boolean {
   return (
     t.includes("switch to another model") ||
     t.includes("requires usage credits") ||
-    t.includes("not available on your plan")
+    t.includes("requires extra usage") ||
+    t.includes("issue with the selected model") ||
+    /not available on your (?:\w+ )?plan/u.test(t)
   );
+}
+
+const MODEL_STOPWORDS = new Set(["the", "this", "that", "selected", "model", "a", "an"]);
+
+/** The model family named by a refusal or model-limit message, when the caller didn't track one. */
+export function unavailableModelFromText(text: string): string | undefined {
+  const claudeId = text.match(/\bclaude-(?:\d+(?:[.-]\d+)*-)?([a-z]+)\b/iu);
+  if (claudeId?.[1]) return claudeId[1].toLowerCase();
+  const known = text.match(/\b(fable|mythos|opus|sonnet|haiku)\b/iu);
+  if (known?.[1]) return known[1].toLowerCase();
+  const inParens = text.match(/selected model \(([^)]+)\)/iu);
+  if (inParens?.[1]) {
+    const word = inParens[1]
+      .trim()
+      .toLowerCase()
+      .split(/[\s_-]+/u)[0];
+    if (word && !MODEL_STOPWORDS.has(word)) return word;
+  }
+  const leading = text
+    .trim()
+    .match(/^([a-z]+)(?:\s+\d+(?:\.\d+)*)?\s+(?:requires|is not available)\b/iu);
+  if (leading?.[1]) {
+    const word = leading[1].toLowerCase();
+    if (!MODEL_STOPWORDS.has(word)) return word;
+  }
+  return undefined;
 }
 
 /** Claude Code's result event (`--output-format json`, the last stream-json line, or the SDK's result). */
 export function parseClaudeResult(root: Readonly<Record<string, unknown>>): ClaudeResult {
   const num = (value: unknown) => (typeof value === "number" ? value : undefined);
-  const text = typeof root["result"] === "string" ? root["result"] : "";
+  const rawResult = typeof root["result"] === "string" ? root["result"] : "";
+  const text =
+    rawResult !== ""
+      ? rawResult
+      : Array.isArray(root["errors"])
+        ? root["errors"].filter((e): e is string => typeof e === "string").join("\n")
+        : "";
   const isError = root["is_error"] === true;
   const statusValue = num(root["api_error_status"]);
   const status = statusValue === undefined ? undefined : Math.trunc(statusValue);

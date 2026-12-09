@@ -84,6 +84,7 @@ export class ClaudeAccounts {
       onSignedIn: (key) => {
         options.log?.(`signed the ${key} account in`);
         options.monitor.keeper.recheck(key);
+        void options.monitor.clearUnavailableModels(key).catch(() => {});
         options.monitor.markDue(key);
       },
     });
@@ -137,6 +138,7 @@ export class ClaudeAccounts {
           await this.edit(change.key, (config, id) => remove(config, id));
           this.logins.cancel(change.key);
           await this.forgetSignIn(change.key);
+          await this.options.monitor.clearUnavailableModels(change.key).catch(() => {});
           this.options.log?.(`removed the ${change.key} account`);
           break;
         }

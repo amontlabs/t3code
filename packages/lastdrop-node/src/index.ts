@@ -23,6 +23,7 @@ export * from "./threadRouter.ts";
 export {
   classifyResult,
   limitKind,
+  modelUnavailable,
   needsExactRule,
   parseClaudeResult,
   redirects,
@@ -33,6 +34,7 @@ export {
   splitCommand,
   standardRetryPolicy,
   type ThreadIdentity,
+  unavailableModelFromText,
   unwrapCommand,
   userAuthOverride,
 } from "@t3tools/lastdrop-core";

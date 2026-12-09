@@ -732,4 +732,128 @@ describe("lastdrop fallback partway through a run", () => {
         }),
       ),
   );
+
+  it.live("continues on the next entry when Claude refuses a model as unavailable", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const cwd = yield* checkpointWorkspace("lastdrop-model-unavailable");
+        const claudeCalls = yield* makeFakeCalls;
+        const codexCalls = yield* makeFakeCalls;
+        const FABLE_AGENT: AgentDefinition = {
+          name: "fable-chain",
+          description: "Fable with fallback.",
+          enabled: true,
+          chain: [
+            { provider: "claude", instanceId: CLAUDE, providerLabel: "Claude", model: "fable" },
+            {
+              provider: "codex",
+              instanceId: CODEX,
+              providerLabel: "Codex",
+              model: "gpt-6.2-sol",
+            },
+          ],
+        };
+        const selection: ModelSelection = { instanceId: LASTDROP, model: "fable-chain" };
+        const claude = makeFakeAdapter({
+          instanceId: CLAUDE,
+          driver: ProviderDriverKind.make("claudeAgent"),
+          capabilities: ClaudeProviderCapabilitiesV2,
+          calls: claudeCalls,
+          failedRunOrdinals: new Set([1]),
+          failure: makeProviderFailure({
+            message:
+              "Fable 5.2 requires usage credits. Switch to another model, or manage usage credits, to continue.",
+            class: "provider_error",
+          }),
+        });
+        const codex = makeFakeAdapter({
+          instanceId: CODEX,
+          driver: ProviderDriverKind.make("codex"),
+          capabilities: CodexProviderCapabilitiesV2,
+          calls: codexCalls,
+        });
+        const room = makeRoom();
+        const signals = makeFallbackSignals();
+        const lastdrop = makeRouterAdapter({
+          instanceId: LASTDROP,
+          agents: () => [FABLE_AGENT],
+          resolveTarget: (id) =>
+            Effect.succeed(id === CLAUDE ? claude : id === CODEX ? codex : undefined),
+          room,
+          fallbacks: signals,
+        });
+        const registry = ProviderAdapterRegistry.layerFromAdapters([claude, codex, lastdrop]);
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          yield* Effect.forkScoped(runFallbackReactor(signals));
+          const settled = (ordinal: number) =>
+            orchestrator.streamStoredEvents.pipe(
+              Stream.filter(
+                ({ event }) =>
+                  event.type === "run.updated" &&
+                  event.payload.ordinal === ordinal &&
+                  (event.payload.status === "completed" || event.payload.status === "cancelled"),
+              ),
+              Stream.runHead,
+              Effect.andThen(worker.drain()),
+            );
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create-fable"),
+            threadId,
+            projectId,
+            createdBy: "user",
+            creationSource: "web",
+            title: "Fable fallback",
+            modelSelection: selection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("first-fable"),
+            messageId: MessageId.make("first-fable"),
+            threadId,
+            text: "Audit this repo",
+            attachments: [],
+            modelSelection: selection,
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* settled(1);
+          yield* settled(2);
+          const projection = yield* orchestrator.getThreadProjection(threadId);
+          assert.deepEqual(
+            projection.runs.map((run) => [run.ordinal, run.status]),
+            [
+              [1, "cancelled"],
+              [2, "completed"],
+            ],
+          );
+          assert.equal((yield* Ref.get(codexCalls.turns)).length, 1);
+        }).pipe(
+          Effect.provide(
+            Layer.merge(
+              ProviderReplayHarness.layerWithRegistry(
+                {
+                  name: "lastdrop-model-unavailable",
+                  runtimePolicyOverride: {
+                    cwd,
+                    approvalPolicy: "never",
+                    sandboxPolicy: { type: "readOnly" },
+                  },
+                },
+                registry,
+              ),
+              EffectOutbox.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
+            ),
+          ),
+        );
+      }),
+    ),
+  );
 });

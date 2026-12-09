@@ -13,6 +13,7 @@ import {
   classifyResult,
   isLastdropEndpointEnvironment,
   limitKind,
+  modelUnavailable,
   parseClaudeResult,
   RETRY_PROMPT,
   RetryMachine,
@@ -21,6 +22,7 @@ import {
   type RouteInput,
   standardRetryPolicy,
   type ThreadIdentity,
+  unavailableModelFromText,
 } from "@t3tools/lastdrop-node";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -48,9 +50,16 @@ export interface QueryRouter {
   recordFork(source: string, forked: string): Promise<void>;
   copySubagents(source: string, forked: string): Promise<void>;
   markFull(account: string): void;
+  markModelFull(account: string, model: string): void;
+  markModelUnavailable(account: string, model: string): void;
   markTroubled(account: string): void;
   signInWorks(account: string): Promise<boolean>;
   limitNotice(
+    account: string,
+    model: string | undefined,
+    delegated: boolean,
+  ): Promise<{ readonly notice: string; readonly to: string | undefined }>;
+  modelUnavailableNotice(
     account: string,
     model: string | undefined,
     delegated: boolean,
@@ -157,6 +166,30 @@ function isRejectedRateLimit(m: SDKMessage): boolean {
   return info?.status === "rejected";
 }
 
+/** Synthetic error assistant text emitted before an error `result` (e.g. model requires usage credits). */
+function errorAssistantText(m: SDKMessage): string | undefined {
+  if (m.type !== "assistant") return undefined;
+  const raw = m as {
+    isApiErrorMessage?: unknown;
+    message?: { model?: unknown; content?: unknown };
+  };
+  if (raw.isApiErrorMessage !== true && raw.message?.model !== "<synthetic>") return undefined;
+  const content = raw.message?.content;
+  if (typeof content === "string") return content || undefined;
+  if (!Array.isArray(content)) return undefined;
+  const text = content
+    .map((block) =>
+      block !== null &&
+      typeof block === "object" &&
+      typeof (block as { text?: unknown }).text === "string"
+        ? (block as { text: string }).text
+        : "",
+    )
+    .filter((part) => part !== "")
+    .join("\n");
+  return text || undefined;
+}
+
 /** The result with the notice as its error, so the turn's failure in T3 reads it too. */
 function withNotice(message: SDKResultMessage, notice: string): SDKResultMessage {
   const errors = (message as { errors?: unknown }).errors;
@@ -224,8 +257,10 @@ export function wrapQueryRunner(
       retryDelayMs(standardRetryPolicy, failures, r),
     );
     let pendingNotice = route?.notice;
+    let currentModel = input.model;
     const cut = new CutWorkTracker();
     let rejected = false;
+    let lastErrorAssistantText: string | undefined;
     let released: Deferred.Deferred<SDKMessage> | undefined;
     let closed = false;
     const closeOnce = Effect.suspend(() => {
@@ -251,6 +286,8 @@ export function wrapQueryRunner(
       const lead: SDKMessage[] = [];
       cut.observe(message);
       if (isRejectedRateLimit(message)) rejected = true;
+      const assistantError = errorAssistantText(message);
+      if (assistantError !== undefined) lastErrorAssistantText = assistantError;
       if (!isResult(message)) {
         // The thread had to leave its account: say so just before its first answer (earlier frames, such as
         // `init`, arrive before the adapter's turn takes notices).
@@ -266,17 +303,79 @@ export function wrapQueryRunner(
         pendingNotice = undefined;
       }
       const parsed = parseClaudeResult(message as unknown as Record<string, unknown>);
-      const kind = limitKind(parsed.text);
+      const unavailableText = parsed.text !== "" ? parsed.text : (lastErrorAssistantText ?? "");
+      const unavailable =
+        parsed.isError && (parsed.modelUnavailable || modelUnavailable(unavailableText));
+      const kind = unavailable ? "none" : limitKind(parsed.text);
       const accountLimit =
-        parsed.isError &&
-        !parsed.modelUnavailable &&
-        (parsed.limitReached || rejected) &&
-        kind !== "model";
+        parsed.isError && !unavailable && (parsed.limitReached || rejected) && kind !== "model";
+      const modelLimit = parsed.isError && !unavailable && kind === "model";
       rejected = false;
+      lastErrorAssistantText = undefined;
+      if (unavailable) {
+        const failedModel = currentModel ?? unavailableModelFromText(unavailableText);
+        if (failedModel !== undefined) router.markModelUnavailable(account, failedModel);
+        const { notice, to } = yield* io(() =>
+          router.modelUnavailableNotice(account, failedModel, input.delegated),
+        ).pipe(
+          Effect.orElseSucceed(() => ({
+            notice: `lastdrop: Claude account ${account} doesn't have this model available.`,
+            to: undefined,
+          })),
+        );
+        if (to === undefined) {
+          log(
+            `thread ${label} on ${account}: model ${failedModel ?? "unknown"} unavailable, and no other account has it`,
+          );
+          return {
+            emit: [...lead, noticeMessage(notice, message.session_id), message],
+            end: false,
+          };
+        }
+        const work = cut.work();
+        log(
+          `thread ${label} on ${account}: model ${failedModel ?? "unknown"} unavailable; ending the query so the thread continues on ${to} (${work.length} cut: ${work.map((w) => w.label).join("; ") || "none"})`,
+        );
+        options.onLimitMove?.({ threadId: input.threadId, from: account, to, work });
+        return {
+          emit: [...lead, noticeMessage(notice, message.session_id), withNotice(message, notice)],
+          end: true,
+        };
+      }
+      if (modelLimit) {
+        const limitedModel = currentModel ?? unavailableModelFromText(parsed.text);
+        if (limitedModel !== undefined) router.markModelFull(account, limitedModel);
+        const { notice, to } = yield* io(() =>
+          router.limitNotice(account, limitedModel, input.delegated),
+        ).pipe(
+          Effect.orElseSucceed(() => ({
+            notice: `lastdrop: Claude account ${account} reached its usage limit.`,
+            to: undefined,
+          })),
+        );
+        if (to === undefined) {
+          log(
+            `thread ${label} on ${account}: model ${limitedModel ?? "unknown"} limit, and no other account has room`,
+          );
+          return {
+            emit: [...lead, noticeMessage(notice, message.session_id), message],
+            end: false,
+          };
+        }
+        const work = cut.work();
+        log(
+          `thread ${label} on ${account}: model ${limitedModel ?? "unknown"} limit; ending the query so the thread continues on ${to} (${work.length} cut: ${work.map((w) => w.label).join("; ") || "none"})`,
+        );
+        options.onLimitMove?.({ threadId: input.threadId, from: account, to, work });
+        return {
+          emit: [...lead, noticeMessage(notice, message.session_id), withNotice(message, notice)],
+          end: true,
+        };
+      }
       if (accountLimit) {
         router.markFull(account);
         const { notice, to } = yield* io(() =>
-          router.limitNotice(account, input.model, input.delegated),
+          router.limitNotice(account, currentModel, input.delegated),
         ).pipe(
           Effect.orElseSucceed(() => ({
             notice: `lastdrop: Claude account ${account} reached its usage limit.`,
@@ -372,6 +471,14 @@ export function wrapQueryRunner(
       messages,
       offer: (message, onQueued) =>
         releaseHeld.pipe(Effect.andThen(session.offer(message, onQueued))),
+      setModel: (model) =>
+        session.setModel(model).pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              currentModel = model;
+            }),
+          ),
+        ),
       interrupt: releaseHeld.pipe(Effect.andThen(session.interrupt)),
       close: closeOnce,
     };

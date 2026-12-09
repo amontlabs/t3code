@@ -17,6 +17,7 @@ import {
   type ServerProviderModel,
   type ThreadId,
 } from "@t3tools/contracts";
+import { modelUnavailable } from "@t3tools/lastdrop-node";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
@@ -498,9 +499,13 @@ export const makeRouterAdapter = (options: RouterOptions): Adapter => {
     ) {
       const quota = quotaNotices.get(event.providerTurnId);
       quotaNotices.delete(event.providerTurnId);
+      const unavailable =
+        event.status === "failed" &&
+        step.provider === "claude" &&
+        modelUnavailable(event.failure.message);
       if (
         event.status !== "failed" ||
-        (quota === undefined && !isUsageLimit(step.provider, event.failure))
+        (quota === undefined && !unavailable && !isUsageLimit(step.provider, event.failure))
       )
         return [event];
       const turn = turns.get(event.providerThreadId);
@@ -529,7 +534,9 @@ export const makeRouterAdapter = (options: RouterOptions): Adapter => {
         providerTurnId: event.providerTurnId,
         ordinal: (event.failureItemOrdinal ?? event.runOrdinal * 100) + 1,
         title: "Continuing on another entry",
-        message: `${agent.name} reached a usage limit on ${stepLabel(step)}. lastdrop continues on the next entry with room; the next run names it.`,
+        message: unavailable
+          ? `${agent.name} couldn't run ${stepLabel(step)} (model unavailable on the available Claude accounts). lastdrop continues on the next entry with room; the next run names it.`
+          : `${agent.name} reached a usage limit on ${stepLabel(step)}. lastdrop continues on the next entry with room; the next run names it.`,
       });
       const handover: ProviderAdapterV2Event = {
         type: "turn.terminal",
@@ -539,7 +546,9 @@ export const makeRouterAdapter = (options: RouterOptions): Adapter => {
         runOrdinal: event.runOrdinal,
         status: "cancelled",
         failure: null,
-        reason: `lastdrop: ${agent.name} continues on the next entry after a usage limit on ${stepLabel(step)}.`,
+        reason: unavailable
+          ? `lastdrop: ${agent.name} continues on the next entry because ${stepLabel(step)} isn't available on any Claude account.`
+          : `lastdrop: ${agent.name} continues on the next entry after a usage limit on ${stepLabel(step)}.`,
         threadDisposition: event.threadDisposition,
       };
       return notice === undefined ? [handover] : [notice, handover];

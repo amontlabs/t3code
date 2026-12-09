@@ -69,6 +69,7 @@ export const lastdropRouting: Effect.Effect<LastdropRouting | undefined> = Effec
     paths,
     ledger: new SessionLedger(`${dataDir}/sessions.json`),
     statuses: () => statuses.read(),
+    updateStatuses: (change) => statuses.update(change),
     newSessionId: () => NodeCrypto.randomUUID(),
     log,
   });

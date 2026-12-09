@@ -310,4 +310,67 @@ describe("choosing an account", () => {
       ),
     ).toBe("app-uuid");
   });
+
+  it("skips accounts where the model is unavailable and prefers included plans over paid extra usage", () => {
+    const proNoFable = candidate("claude-2", 10, 10, {
+      priority: true,
+      weeklyResetsAt: T0 + DAY,
+      size: planSize("Pro"),
+      modelUnavailable: true,
+    });
+    const ultra = candidate("main", 0, 50, {
+      modelUsed: 17,
+      weeklyResetsAt: T0 + 6 * DAY,
+      modelResetsAt: T0 + 6 * DAY,
+      size: planSize("Ultra"),
+    });
+    expect(pick([proNoFable, ultra])?.id).toBe("main");
+    expect(pickForThread([proNoFable, ultra])?.id).toBe("main");
+    // Even with unknown usage, an account lacking the model is never picked as last resort.
+    expect(
+      pick([
+        candidate("claude-2", undefined, undefined, { priority: true, modelUnavailable: true }),
+      ]),
+    ).toBeUndefined();
+
+    // Pro with extra usage yields to included Ultra (even when Pro is priority), and steps in once Ultra is full.
+    const proCredits = candidate("claude-2", 10, 10, {
+      priority: true,
+      weeklyResetsAt: T0 + DAY,
+      size: planSize("Pro"),
+      modelNeedsCredits: true,
+    });
+    expect(pick([proCredits, ultra])?.id).toBe("main");
+    expect(pickForThread([proCredits, ultra])?.id).toBe("main");
+    expect(pick([proCredits, { ...ultra, modelUsed: 100 }])?.id).toBe("claude-2");
+    expect(pickForThread([proCredits, { ...ultra, modelUsed: 100 }])?.id).toBe("claude-2");
+
+    // Routing badges keep Threads/Subagents on priority Pro while putting Fable on Ultra.
+    const badges = routingBadges([
+      {
+        id: "main",
+        plan: "Ultra",
+        reading: {
+          session: 0,
+          weekly: 17,
+          models: { Fable: 17 },
+          resetsAt: { Weekly: T0 + 6 * DAY, Fable: T0 + 6 * DAY },
+          usable: true,
+        },
+      },
+      {
+        id: "claude-2",
+        plan: "Pro",
+        priority: true,
+        reading: {
+          session: 76,
+          weekly: 11,
+          models: {},
+          resetsAt: { Session: T0 + 4 * HOUR, Weekly: T0 + DAY },
+          usable: true,
+        },
+      },
+    ]);
+    expect(badges).toEqual({ main: ["Fable"], "claude-2": ["Threads", "Subagents"] });
+  });
 });

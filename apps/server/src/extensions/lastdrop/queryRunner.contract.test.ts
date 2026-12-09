@@ -49,10 +49,11 @@ const lookupFields: Record<keyof ClaudeAdapterV2.ClaudeAgentSdkSubagentLookupInp
 type Session = ClaudeAdapterV2.ClaudeAgentSdkQuerySession;
 const sessionMethods: Pick<
   Record<keyof Session, true>,
-  "messages" | "offer" | "interrupt" | "close"
+  "messages" | "offer" | "setModel" | "interrupt" | "close"
 > = {
   messages: true,
   offer: true,
+  setModel: true,
   interrupt: true,
   close: true,
 };
@@ -69,7 +70,7 @@ describe("the wrapper's contract with T3's Claude adapter", () => {
     assert.lengthOf(Object.keys(openFields), 5);
     assert.lengthOf(Object.keys(forkFields), 5);
     assert.lengthOf(Object.keys(lookupFields), 5);
-    assert.lengthOf(Object.keys(sessionMethods), 4);
+    assert.lengthOf(Object.keys(sessionMethods), 5);
   });
 
   it("a new thread opens with `sessionId`, a resumed one with `resume`, a rewind adds `resumeSessionAt`", () => {

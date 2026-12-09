@@ -420,12 +420,55 @@ describe("review fixes: troubled accounts and rewinds at a limit", () => {
     expect(d.forcedBy).toBe("full");
   });
 
-  it("a forced move says why: full or gone", () => {
+  it("a forced move says why: full, modelUnavailable, or gone", () => {
     const gone = decide(
       { resume: "X" },
       { sessions: { X: "Gone" }, candidates: [candidate("B", 0, 0)], transcript: transcript(MIN) },
     );
     expect(gone.forcedBy).toBe("gone");
+
+    const unavailable = decide(
+      { resume: "X", resumeSessionAt: "msg-1" },
+      {
+        sessions: { X: "Pro" },
+        candidates: [
+          { ...candidate("Pro", 10, 10), modelUnavailable: true },
+          candidate("Ultra", 0, 20),
+        ],
+        transcript: transcript(MIN),
+      },
+    );
+    expect(unavailable.action).toBe("move");
+    expect(unavailable.account).toBe("Ultra");
+    expect(unavailable.forced).toBe(true);
+    expect(unavailable.forcedBy).toBe("modelUnavailable");
+    expect(unavailable.identity.resumeSessionAt).toBe("msg-1");
+
+    // Model-scoped 100% also forces a warm move off the account.
+    const modelFull = decide(
+      { resume: "X" },
+      {
+        sessions: { X: "A" },
+        candidates: [{ ...candidate("A", 10, 10), modelUsed: 100 }, candidate("B", 10, 10)],
+        transcript: transcript(MIN),
+      },
+    );
+    expect(modelFull.action).toBe("move");
+    expect(modelFull.account).toBe("B");
+    expect(modelFull.forcedBy).toBe("full");
+
+    // When every signed-in account is full or lacks the model, a new thread stays on a fork account (preferring one that has the model) instead of @terminal.
+    const fallback = decide(
+      { sessionId: "N" },
+      {
+        candidates: [
+          { ...candidate("Pro", 10, 10), modelUnavailable: true },
+          candidate("Ultra", 0, 100),
+        ],
+        transcript: COLD,
+      },
+    );
+    expect(fallback.account).toBe("Ultra");
   });
 });
 

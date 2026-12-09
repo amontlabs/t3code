@@ -9,9 +9,15 @@ import {
   blockedUntil,
   clearBlock,
   decodeStatusFile,
+  encodeStatusFile,
+  isModelUnavailable,
+  modelKey,
+  modelNeedsCredits,
   poolRoom,
   readingFromStatus,
   recordBlock,
+  statusWithModelUnavailable,
+  statusWithReading,
   windowsFromStatus,
   currentWindows,
   READING_VALID_MS,
@@ -207,5 +213,89 @@ describe("windows from a usage.json entry", () => {
     ]);
     expect(currentWindows(windows, now - READING_VALID_MS - 1, now)).toEqual([]);
     expect(currentWindows(windows, undefined, now)).toEqual([]);
+  });
+});
+
+describe("model availability on an account", () => {
+  it("normalizes Claude model identifiers into canonical family keys", () => {
+    expect(modelKey("claude-fable-5-2")).toBe("fable");
+    expect(modelKey("claude-fable-5-2[1m]")).toBe("fable");
+    expect(modelKey("Fable 5.2")).toBe("fable");
+    expect(modelKey("claude-3-5-sonnet-20241022")).toBe("sonnet");
+    expect(modelKey("default")).toBeUndefined();
+    expect(modelKey(undefined)).toBeUndefined();
+  });
+
+  it("treats Pro/Free without extra usage or a model window as lacking Fable, while keeping other models available", () => {
+    const plain = { models: {} };
+    expect(isModelUnavailable(plain, "Pro", "claude-fable-5-2")).toBe(true);
+    expect(isModelUnavailable(plain, "Free", "fable")).toBe(true);
+    expect(isModelUnavailable(plain, "Pro", "claude-opus-4-6")).toBe(false);
+    expect(isModelUnavailable(plain, "Pro", "claude-sonnet-4-6")).toBe(false);
+    expect(isModelUnavailable(plain, "Ultra", "claude-fable-5-2")).toBe(false);
+    expect(isModelUnavailable(plain, "Max 5x", "claude-fable-5-2")).toBe(false);
+    // Pro with extra usage enabled can run Fable on paid credits, not blocked.
+    const withCredits = { models: {}, extraUsage: true };
+    expect(isModelUnavailable(withCredits, "Pro", "claude-fable-5-2")).toBe(false);
+    expect(modelNeedsCredits(withCredits, "Pro", "claude-fable-5-2")).toBe(true);
+    expect(modelNeedsCredits(withCredits, "Pro", "claude-opus-4-6")).toBe(false);
+    // A runtime refusal overrides extraUsage and blocks any plan for that model only.
+    const refused = { models: {}, extraUsage: true, unavailableModels: ["fable"] };
+    expect(isModelUnavailable(refused, "Pro", "claude-fable-5-2")).toBe(true);
+    expect(modelNeedsCredits(refused, "Pro", "claude-fable-5-2")).toBe(false);
+    expect(isModelUnavailable(refused, "Max 5x", "claude-fable-5-2")).toBe(true);
+    expect(isModelUnavailable(refused, "Max 5x", "claude-sonnet-4-6")).toBe(false);
+    // An explicit model window on Pro overrides the plan heuristic.
+    expect(isModelUnavailable({ models: { Fable: 10 } }, "Pro", "claude-fable-5-2")).toBe(false);
+  });
+
+  it("persists extraUsage and unavailableModels in usage.json and clears refusals on upgrade, extraUsage or model window", () => {
+    const initial: AccountStatus = { session: 10, weekly: 20, at: now, plan: "Max 5x" };
+    const refused = statusWithModelUnavailable(initial, "claude-fable-5-2", now + 1000)!;
+    const decoded = decodeStatusFile(encodeStatusFile({ acc: { ...refused, extraUsage: false } }));
+    expect(decoded["acc"]?.extraUsage).toBe(false);
+    expect(decoded["acc"]?.unavailableModels).toEqual({ fable: now + 1000 });
+    // Even after the 2h usage reading expires, extraUsage and recorded refusals stay readable.
+    const stale = readingFromStatus(decoded["acc"], now + READING_VALID_MS + 1000);
+    expect(stale.session).toBeUndefined();
+    expect(stale.extraUsage).toBe(false);
+    expect(stale.unavailableModels).toEqual(["fable"]);
+
+    // Routine refresh on same plan keeps the refusal.
+    const samePlan = statusWithReading(decoded["acc"], {
+      windows: [{ label: "Weekly", usedPercent: 25 }],
+      at: now + minutes(5),
+      plan: "Max 5x",
+      extraUsage: false,
+    });
+    expect(samePlan.unavailableModels).toEqual({ fable: now + 1000 });
+    // Upgrading plan, enabling extra usage, or gaining a Fable window clears it.
+    expect(
+      statusWithReading(samePlan, {
+        windows: [{ label: "Weekly", usedPercent: 25 }],
+        at: now + minutes(10),
+        plan: "Ultra",
+        extraUsage: false,
+      }).unavailableModels,
+    ).toBeUndefined();
+    expect(
+      statusWithReading(samePlan, {
+        windows: [{ label: "Weekly", usedPercent: 25 }],
+        at: now + minutes(10),
+        plan: "Max 5x",
+        extraUsage: true,
+      }).unavailableModels,
+    ).toBeUndefined();
+    expect(
+      statusWithReading(samePlan, {
+        windows: [
+          { label: "Weekly", usedPercent: 25 },
+          { label: "Fable Weekly", usedPercent: 0 },
+        ],
+        at: now + minutes(10),
+        plan: "Max 5x",
+        extraUsage: false,
+      }).unavailableModels,
+    ).toBeUndefined();
   });
 });

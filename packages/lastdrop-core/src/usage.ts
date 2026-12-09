@@ -61,6 +61,10 @@ export interface AccountStatus {
   readonly signInDetail?: string | undefined;
   /** When the sign-in itself ends (Claude Code's `refreshTokenExpiresAt`), epoch ms. */
   readonly signInEndsAt?: number | undefined;
+  /** Whether usable extra usage / spend credits are enabled, from Anthropic's usage answer. */
+  readonly extraUsage?: boolean | undefined;
+  /** Models this account refused as unavailable on its plan (canonical family key -> epoch ms). */
+  readonly unavailableModels?: Readonly<Record<string, number>> | undefined;
 }
 
 /** One reading of an account's limits for routing. */
@@ -72,6 +76,10 @@ export interface Reading {
   readonly resetsAt?: Readonly<Record<string, number>> | undefined;
   /** False when only signing in again would let it run anything. */
   readonly usable: boolean;
+  /** Whether usable extra usage / spend credits are enabled, when known. */
+  readonly extraUsage?: boolean | undefined;
+  /** Canonical model family keys recorded as unavailable on this account. */
+  readonly unavailableModels?: ReadonlyArray<string> | undefined;
 }
 
 const MINUTE = 60_000;
@@ -90,8 +98,68 @@ const RETRY_AFTER_MAX_MS = HOUR;
 /** Nothing is known about its limits. */
 export const isUnknown = (r: Reading): boolean => r.session === undefined || r.weekly === undefined;
 
+/** Canonical lowercase family key ("claude-fable-5-2[1m]" → "fable", "claude-3-5-sonnet" → "sonnet"). */
+export function modelKey(model: string | undefined): string | undefined {
+  const trimmed = model
+    ?.trim()
+    .toLowerCase()
+    .replace(/\[[^\]]*\]$/u, "")
+    .trim();
+  if (!trimmed || trimmed === "default") return undefined;
+  const familyFirst = trimmed.match(/^claude-([a-z]+)(?:[-_\s\d]|$)/u);
+  if (familyFirst?.[1]) return familyFirst[1];
+  const versionFirst = trimmed.match(/^claude-\d+(?:[.-]\d+)*-([a-z]+)(?:[-_\s\d]|$)/u);
+  if (versionFirst?.[1]) return versionFirst[1];
+  const word = trimmed.split(/[\s_-]+/u)[0];
+  return word || undefined;
+}
+
+const PLANS_WITHOUT_INCLUDED_FABLE = new Set(["pro", "free"]);
+
+const lacksIncludedModel = (
+  reading: Pick<Reading, "models">,
+  plan: string | undefined,
+  model: string | undefined,
+): boolean => {
+  if (modelKey(model) !== "fable") return false;
+  if (usedForModel(reading, model) !== undefined) return false;
+  const normalizedPlan = plan?.trim().toLowerCase();
+  return normalizedPlan !== undefined && PLANS_WITHOUT_INCLUDED_FABLE.has(normalizedPlan);
+};
+
+/**
+ * Whether `model` cannot run on this account right now: either Anthropic refused it on this account,
+ * or it's a plan (Pro/Free) without included Fable and without extra usage enabled.
+ */
+export function isModelUnavailable(
+  reading: Pick<Reading, "models" | "extraUsage" | "unavailableModels">,
+  plan: string | undefined,
+  model: string | undefined,
+): boolean {
+  const key = modelKey(model);
+  if (key === undefined) return false;
+  if (reading.unavailableModels?.includes(key) === true) return true;
+  return lacksIncludedModel(reading, plan, model) && reading.extraUsage !== true;
+}
+
+/**
+ * Whether running `model` on this account spends paid extra-usage credits rather than included plan
+ * allowance (Pro/Free with extra usage enabled and no included model window).
+ */
+export function modelNeedsCredits(
+  reading: Pick<Reading, "models" | "extraUsage" | "unavailableModels">,
+  plan: string | undefined,
+  model: string | undefined,
+): boolean {
+  if (isModelUnavailable(reading, plan, model)) return false;
+  return lacksIncludedModel(reading, plan, model) && reading.extraUsage === true;
+}
+
 /** The weekly limit scoped to `model` ("claude-fable-5-2", "fable"), if the account has one. */
-export function usedForModel(reading: Reading, model: string | undefined): number | undefined {
+export function usedForModel(
+  reading: Pick<Reading, "models">,
+  model: string | undefined,
+): number | undefined {
   const m = model?.toLowerCase();
   if (!m) return undefined;
   for (const [name, used] of Object.entries(reading.models)) {
@@ -190,12 +258,20 @@ export function readingFromStatus(
     session = 100;
     weekly = 100;
   }
+  const unavailableModels =
+    status?.unavailableModels === undefined
+      ? undefined
+      : Object.keys(status.unavailableModels).filter((k) => k !== "");
   return {
     session,
     weekly,
     models,
     ...(Object.keys(resetsAt).length === 0 ? {} : { resetsAt }),
     usable,
+    ...(status?.extraUsage === undefined ? {} : { extraUsage: status.extraUsage }),
+    ...(unavailableModels === undefined || unavailableModels.length === 0
+      ? {}
+      : { unavailableModels }),
   };
 }
 
@@ -282,6 +358,16 @@ export function decodeStatusFile(json: string): Record<string, AccountStatus> {
       return result;
     };
     const signIn = str("signIn");
+    const unavailableRaw = numbers(raw["unavailableModels"], (v) => v * 1000);
+    const unavailableModels =
+      unavailableRaw === undefined
+        ? undefined
+        : Object.fromEntries(
+            Object.entries(unavailableRaw).flatMap(([k, v]) => {
+              const key = modelKey(k);
+              return key === undefined ? [] : [[key, v] as const];
+            }),
+          );
     out[id] = dropUndefined({
       session: num("session"),
       weekly: num("weekly"),
@@ -294,6 +380,11 @@ export function decodeStatusFile(json: string): Record<string, AccountStatus> {
       signIn: SIGN_IN_STATES.find((s) => s === signIn),
       signInDetail: str("signInDetail"),
       signInEndsAt: date(raw["signInEndsAt"]),
+      extraUsage: typeof raw["extraUsage"] === "boolean" ? raw["extraUsage"] : undefined,
+      unavailableModels:
+        unavailableModels !== undefined && Object.keys(unavailableModels).length > 0
+          ? unavailableModels
+          : undefined,
     });
   }
   return out;
@@ -316,9 +407,18 @@ export function encodeStatusFile(statuses: Readonly<Record<string, AccountStatus
       s.resetsAt === undefined
         ? undefined
         : Object.fromEntries(Object.entries(s.resetsAt).map(([k, v]) => [k, v / 1000]));
+    const unavailableModels =
+      s.unavailableModels === undefined || Object.keys(s.unavailableModels).length === 0
+        ? undefined
+        : Object.fromEntries(
+            Object.entries(s.unavailableModels)
+              .toSorted(([a], [b]) => a.localeCompare(b))
+              .map(([k, v]) => [k, v / 1000]),
+          );
     out[id] = dropUndefined({
       at: Number.isFinite(s.at) ? s.at / 1000 : DISTANT_PAST_SECONDS,
       blockedUntil: seconds(s.blockedUntil),
+      extraUsage: s.extraUsage,
       failures: s.failures,
       models: s.models,
       plan: s.plan,
@@ -327,6 +427,7 @@ export function encodeStatusFile(statuses: Readonly<Record<string, AccountStatus
       signIn: s.signIn,
       signInDetail: s.signInDetail,
       signInEndsAt: seconds(s.signInEndsAt),
+      unavailableModels,
       weekly: s.weekly,
     });
   }
@@ -338,7 +439,8 @@ const DISTANT_PAST_SECONDS = -62_135_769_600;
 
 /**
  * The status after a successful reading at `at` (the app's `SubagentUsage.update`): numbers, models and
- * resets from the windows when newer than what's kept; the plan whenever known.
+ * resets from the windows when newer than what's kept; the plan whenever known. Clears recorded model
+ * refusals when the plan changes, extra usage turns on, or a model's own window appears.
  */
 export function statusWithReading(
   status: AccountStatus | undefined,
@@ -346,21 +448,69 @@ export function statusWithReading(
     readonly windows: ReadonlyArray<UsageWindow>;
     readonly at: number;
     readonly plan?: string | undefined;
+    readonly extraUsage?: boolean | undefined;
   },
 ): AccountStatus {
   let entry: AccountStatus = status ?? { at: -Infinity };
+  const prevPlan = entry.plan?.trim().toLowerCase();
+  const nextPlan = reading.plan?.trim().toLowerCase();
+  const planChanged = prevPlan !== undefined && nextPlan !== undefined && prevPlan !== nextPlan;
+  const extraUsageEnabled = reading.extraUsage === true && entry.extraUsage !== true;
+  let parsed: Reading | undefined;
   if (reading.at > entry.at) {
-    const r = readingFromWindows(reading.windows);
+    parsed = readingFromWindows(reading.windows);
     entry = dropUndefined({
       ...entry,
-      session: r.session,
-      weekly: r.weekly,
-      models: Object.keys(r.models).length === 0 ? undefined : r.models,
+      session: parsed.session,
+      weekly: parsed.weekly,
+      models: Object.keys(parsed.models).length === 0 ? undefined : parsed.models,
       resetsAt: resetsFromWindows(reading.windows),
+      ...(reading.extraUsage === undefined ? {} : { extraUsage: reading.extraUsage }),
       at: reading.at,
     });
+  } else if (reading.extraUsage !== undefined && entry.extraUsage === undefined) {
+    entry = { ...entry, extraUsage: reading.extraUsage };
   }
-  return reading.plan === undefined ? entry : { ...entry, plan: reading.plan };
+  if (reading.plan !== undefined) {
+    entry = { ...entry, plan: reading.plan };
+  }
+  if (entry.unavailableModels !== undefined) {
+    if (planChanged || extraUsageEnabled) {
+      entry = statusWithoutUnavailableModels(entry);
+    } else if (parsed !== undefined) {
+      const remaining = Object.fromEntries(
+        Object.entries(entry.unavailableModels).filter(
+          ([key]) => usedForModel(parsed!, key) === undefined,
+        ),
+      );
+      entry =
+        Object.keys(remaining).length === 0
+          ? statusWithoutUnavailableModels(entry)
+          : { ...entry, unavailableModels: remaining };
+    }
+  }
+  return entry;
+}
+
+/** Records that this account refused `model` as unavailable on its plan. */
+export function statusWithModelUnavailable(
+  status: AccountStatus | undefined,
+  model: string | undefined,
+  at: number,
+): AccountStatus | undefined {
+  const key = modelKey(model);
+  if (key === undefined) return status;
+  const entry: AccountStatus = status ?? { at: -Infinity };
+  return {
+    ...entry,
+    unavailableModels: { ...entry.unavailableModels, [key]: at },
+  };
+}
+
+/** Clears recorded model-unavailable refusals (e.g. after re-signing in or a plan upgrade). */
+export function statusWithoutUnavailableModels(status: AccountStatus): AccountStatus {
+  const { unavailableModels: _removed, ...rest } = status;
+  return rest;
 }
 
 /** The status with the keeper's judgement of the sign-in. */

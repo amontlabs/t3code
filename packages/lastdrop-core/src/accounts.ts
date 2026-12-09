@@ -4,7 +4,13 @@
  * plan for subagents or the most room in Pro-sized windows for threads.
  */
 import { PRO_SIZE, type PlanSize, planSize } from "./planSize.ts";
-import { type Reading, resetForModel, usedForModel } from "./usage.ts";
+import {
+  isModelUnavailable,
+  modelNeedsCredits,
+  type Reading,
+  resetForModel,
+  usedForModel,
+} from "./usage.ts";
 
 export interface Candidate {
   /** The account's id ("main", "claude-2"). */
@@ -28,6 +34,10 @@ export interface Candidate {
   readonly size?: PlanSize | undefined;
   /** User-selected priority account: wins ahead of reset, plan size and room checks while it has room. */
   readonly priority?: boolean | undefined;
+  /** The run's model is not available on this account; skip it for this model (fine for other models). */
+  readonly modelUnavailable?: boolean | undefined;
+  /** Running the model here would spend paid usage credits; prefer included-plan accounts first. */
+  readonly modelNeedsCredits?: boolean | undefined;
 }
 
 const sizeOf = (c: Candidate): PlanSize => c.size ?? PRO_SIZE;
@@ -42,6 +52,13 @@ const weeklyResetBucket = (c: Candidate): number =>
   Math.min(resetBucket(c.weeklyResetsAt), resetBucket(c.modelResetsAt));
 
 const sessionResetBucket = (c: Candidate): number => resetBucket(c.sessionResetsAt);
+
+/** Negative when `a` includes the model in its plan and `b` would spend paid extra-usage credits. */
+function compareCredits(a: Candidate, b: Candidate): number {
+  const aCredits = a.modelNeedsCredits === true ? 1 : 0;
+  const bCredits = b.modelNeedsCredits === true ? 1 : 0;
+  return aCredits - bCredits;
+}
 
 /** Negative when `a` has explicit priority over `b`. */
 function comparePriority(a: Candidate, b: Candidate): number {
@@ -69,6 +86,7 @@ function compareReset(a: Candidate, b: Candidate): number {
  */
 export function pick<C extends Candidate>(candidates: ReadonlyArray<C>): C | undefined {
   const room = (c: Candidate): number | undefined => {
+    if (c.modelUnavailable === true) return undefined;
     if (c.sessionUsed === undefined || c.weeklyUsed === undefined) return undefined;
     let r = Math.min(100 - c.sessionUsed, 100 - c.weeklyUsed);
     if (c.modelUsed !== undefined) r = Math.min(r, 100 - c.modelUsed);
@@ -83,6 +101,12 @@ export function pick<C extends Candidate>(candidates: ReadonlyArray<C>): C | und
       continue;
     }
     // Ties keep the earlier one in the order.
+    const credits = compareCredits(c, best.candidate);
+    if (credits < 0) {
+      best = { candidate: c, room: r };
+      continue;
+    }
+    if (credits > 0) continue;
     const priority = comparePriority(c, best.candidate);
     if (priority < 0) {
       best = { candidate: c, room: r };
@@ -102,22 +126,26 @@ export function pick<C extends Candidate>(candidates: ReadonlyArray<C>): C | und
   return best?.candidate ?? unknown(candidates);
 }
 
-/** The last resort: an account nothing is known about, priority first, then another than the session's own. */
+/** The last resort: an account nothing is known about, included-plan and priority first, then another than the session's own. */
 export function unknown<C extends Candidate>(candidates: ReadonlyArray<C>): C | undefined {
-  const list = candidates.filter((c) => c.sessionUsed === undefined || c.weeklyUsed === undefined);
-  return (
-    list.find((c) => c.priority === true && !c.isOwn) ??
-    list.find((c) => c.priority === true) ??
-    list.find((c) => !c.isOwn) ??
-    list[0]
+  const list = candidates.filter(
+    (c) =>
+      c.modelUnavailable !== true && (c.sessionUsed === undefined || c.weeklyUsed === undefined),
   );
+  const firstOf = (subset: ReadonlyArray<C>) =>
+    subset.find((c) => c.priority === true && !c.isOwn) ??
+    subset.find((c) => c.priority === true) ??
+    subset.find((c) => !c.isOwn) ??
+    subset[0];
+  return firstOf(list.filter((c) => c.modelNeedsCredits !== true)) ?? firstOf(list);
 }
 
 /**
  * Room in Pro-sized windows: what's left of the 5-hour window and of the week, times the plan's size,
- * whichever is tighter. Undefined when unknown.
+ * whichever is tighter. Undefined when unknown or the model isn't available on this account.
  */
 export function threadRoom(c: Candidate): number | undefined {
+  if (c.modelUnavailable === true) return undefined;
   if (c.sessionUsed === undefined || c.weeklyUsed === undefined) return undefined;
   const size = sizeOf(c);
   let room = Math.min(size.session * (100 - c.sessionUsed), size.weekly * (100 - c.weeklyUsed));
@@ -127,9 +155,9 @@ export function threadRoom(c: Candidate): number | undefined {
 
 /**
  * The account a T3 Code thread starts on, or moves to when moving costs nothing: any account with room
- * (< 100%), preferring a priority account first, then the soonest reset, then the most room in Pro-sized
- * windows. If none is known to have room, one whose usage is unknown. Undefined when every account is at a
- * limit.
+ * (< 100%), preferring included-plan accounts first, then a priority account, then the soonest reset, then
+ * the most room in Pro-sized windows. If none is known to have room, one whose usage is unknown. Undefined
+ * when every account is at a limit or lacks the model.
  */
 export function pickForThread<C extends Candidate>(candidates: ReadonlyArray<C>): C | undefined {
   let found: { candidate: C; room: number } | undefined;
@@ -140,6 +168,12 @@ export function pickForThread<C extends Candidate>(candidates: ReadonlyArray<C>)
       found = { candidate: c, room: r };
       continue;
     }
+    const credits = compareCredits(c, found.candidate);
+    if (credits < 0) {
+      found = { candidate: c, room: r };
+      continue;
+    }
+    if (credits > 0) continue;
     const priority = comparePriority(c, found.candidate);
     if (priority < 0) {
       found = { candidate: c, room: r };
@@ -178,6 +212,8 @@ export function routingBadges(
       modelResetsAt: resetForModel(a.reading, model),
       size: planSize(a.plan),
       priority: a.priority,
+      ...(isModelUnavailable(a.reading, a.plan, model) ? { modelUnavailable: true } : {}),
+      ...(modelNeedsCredits(a.reading, a.plan, model) ? { modelNeedsCredits: true } : {}),
     }));
   const badges: Record<string, string[]> = {};
   const mark = (id: string | undefined, badge: string) => {
@@ -192,8 +228,9 @@ export function routingBadges(
   return badges;
 }
 
-/** True while the account can still answer: below 100% of both windows (and the model's week). */
+/** True while the account can still answer: model available and below 100% of every window. */
 export function hasRoom(c: Candidate): boolean {
+  if (c.modelUnavailable === true) return false;
   if (c.sessionUsed === undefined || c.weeklyUsed === undefined) return false;
   return c.sessionUsed < 100 && c.weeklyUsed < 100 && (c.modelUsed ?? 0) < 100;
 }

@@ -106,7 +106,9 @@ const accountText = (account: FullAccount): string => {
         ? "5-hour window used up"
         : account.window === "model"
           ? "the model's week used up"
-          : "at its limit";
+          : account.window === "unavailable"
+            ? "model not available"
+            : "at its limit";
   return `${account.name}: ${what}${account.until === undefined ? "" : ` until ${clock(account.until)}`}`;
 };
 

@@ -17,6 +17,7 @@ import {
   type SignInState,
   statusWithReading,
   statusWithSignIn,
+  statusWithoutUnavailableModels,
   type UsageWindow,
 } from "@t3tools/lastdrop-core";
 
@@ -146,6 +147,15 @@ export class AccountsMonitor {
     for (const [k, e] of this.entries) if (key === undefined || k === key) e.due = true;
   }
 
+  /** Clears recorded model refusals for an account (e.g. after re-signing in or removing a slot). */
+  async clearUnavailableModels(key: string): Promise<void> {
+    await this.statuses.update((all) => {
+      if (all[key]?.unavailableModels !== undefined) {
+        all[key] = statusWithoutUnavailableModels(all[key]);
+      }
+    });
+  }
+
   /** One pass; a pass already running is joined rather than doubled. */
   tick(): Promise<void> {
     this.ticking ??= this.pass().finally(() => (this.ticking = undefined));
@@ -230,6 +240,7 @@ export class AccountsMonitor {
             windows: snapshot.windows,
             at: snapshot.at,
             plan: snapshot.plan,
+            extraUsage: snapshot.extraUsage,
           });
         }
         const signIn = this.keeper.signIns.get(key);

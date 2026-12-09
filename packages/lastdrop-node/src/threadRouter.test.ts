@@ -12,8 +12,9 @@ import * as NodeFS from "node:fs";
 
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 
-import { accountsFile, claudeFolder } from "./paths.ts";
+import { accountsFile, claudeFolder, statusFile } from "./paths.ts";
 import { SessionLedger } from "./sessionLedger.ts";
+import { StatusStore } from "./statusStore.ts";
 import { makeTestHome, type TestHome } from "./testHome.ts";
 import { ThreadRouter } from "./threadRouter.ts";
 
@@ -457,5 +458,139 @@ describe("the thread router", () => {
     await ledger.record({ session: "X", account: "Pro", at });
     await router.recordFork("X", "nothing-written");
     expect((await ledger.read()).sessions["nothing-written"]).toBeUndefined();
+  });
+
+  it("skips accounts that lack Fable while keeping them available for other models", async () => {
+    const day = 24 * 60 * MIN;
+    let config = emptyConfig();
+    for (const key of ["Pro", "Ultra"]) {
+      config = append(config, { provider: "claude", key, addedAt: 0 });
+    }
+    t.write(accountsFile(t.paths), encodeAccountsConfig(setPriority(config, "claude", "Pro")));
+    statuses = {
+      Pro: {
+        session: 10,
+        weekly: 11,
+        at,
+        plan: "Pro",
+        resetsAt: { Session: at + 4 * 60 * MIN, Weekly: at + day },
+      },
+      Ultra: {
+        session: 0,
+        weekly: 17,
+        models: { Fable: 17 },
+        at,
+        plan: "Ultra",
+        resetsAt: { Weekly: at + 6 * day, Fable: at + 6 * day },
+      },
+    };
+    // Priority Pro with closer reset takes Sonnet/Haiku, but Fable goes straight to Ultra everywhere.
+    expect(
+      (await route({ sessionId: "s1" }, { model: "claude-sonnet-4-6" })).decision?.account,
+    ).toBe("Pro");
+    expect(
+      (await route({ sessionId: "f1" }, { model: "claude-fable-5-2" })).decision?.account,
+    ).toBe("Ultra");
+    expect(
+      (await route({ sessionId: "f2" }, { model: "claude-fable-5-2", delegated: true })).decision
+        ?.account,
+    ).toBe("Ultra");
+    const oneOffFable = await router.oneOffEnvironment("claude-fable-5-2", { PATH: "/bin" });
+    expect(oneOffFable?.["CLAUDE_SECURESTORAGE_CONFIG_DIR"]).toBe(claudeFolder(t.paths, "Ultra"));
+
+    // Pro with extra usage enabled yields to included Ultra, and steps in once Ultra's Fable week hits 100%.
+    statuses = { ...statuses, Pro: { ...statuses["Pro"]!, extraUsage: true } };
+    expect(
+      (await route({ sessionId: "f3" }, { model: "claude-fable-5-2" })).decision?.account,
+    ).toBe("Ultra");
+    statuses = { ...statuses, Ultra: { ...statuses["Ultra"]!, models: { Fable: 100 } } };
+    expect(
+      (await route({ sessionId: "f4" }, { model: "claude-fable-5-2" })).decision?.account,
+    ).toBe("Pro");
+
+    // Without extra usage and with Ultra full on Fable, room("fable") reports Pro unavailable even when Pro's usage is stale.
+    statuses = {
+      ...statuses,
+      Pro: { session: 10, weekly: 11, at: at - 3 * 60 * MIN, plan: "Pro" },
+    };
+    const fableRoom = await router.room("claude-fable-5-2");
+    expect(fableRoom?.full).toEqual(
+      expect.arrayContaining([
+        { name: "Pro", window: "unavailable" },
+        { name: "Ultra", window: "model", until: at + 6 * day },
+      ]),
+    );
+    // Other models still have room on Pro.
+    expect((await router.room("claude-sonnet-4-6"))?.full).toBeUndefined();
+  });
+
+  it("persists runtime model-unavailability refusals and isolates per-model limits", async () => {
+    const store = new StatusStore(statusFile(t.paths));
+    await store.update((all) => {
+      all["Pro"] = { session: 10, weekly: 10, at, plan: "Max 5x" };
+      all["Ultra"] = { session: 0, weekly: 10, at, plan: "Ultra" };
+    });
+    const persistent = new ThreadRouter({
+      paths: t.paths,
+      ledger,
+      statuses: () => store.read(),
+      updateStatuses: (change) => store.update(change),
+      now: () => at,
+      newSessionId: () => ids.shift()!,
+    });
+    persistent.markModelUnavailable("Pro", "claude-fable-5-2[1m]");
+    // Immediate synchronous effect before disk write completes, and persisted afterwards.
+    expect(
+      (
+        await persistent.route({
+          threadId: "t1",
+          identity: { sessionId: "f1" },
+          model: "claude-fable-5-2",
+          env: { PATH: "/bin", HOME: t.paths.home },
+          delegated: true,
+        })
+      ).decision?.account,
+    ).toBe("Ultra");
+    // Flush the background StatusStore write, then verify a fresh router after restart remembers it.
+    await store.update(() => {});
+    const afterRestart = new ThreadRouter({
+      paths: t.paths,
+      ledger,
+      statuses: () => store.read(),
+      now: () => at,
+      newSessionId: () => "r-1",
+    });
+    expect(
+      (
+        await afterRestart.route({
+          threadId: "t2",
+          identity: { sessionId: "f2" },
+          model: "claude-fable-5-2",
+          env: { PATH: "/bin", HOME: t.paths.home },
+          delegated: true,
+        })
+      ).decision?.account,
+    ).toBe("Ultra");
+    // Pro still takes Sonnet after refusing Fable.
+    expect(
+      (
+        await afterRestart.route({
+          threadId: "t3",
+          identity: { sessionId: "s1" },
+          model: "claude-sonnet-4-6",
+          env: { PATH: "/bin", HOME: t.paths.home },
+          delegated: true,
+        })
+      ).decision?.account,
+    ).toBe("Pro");
+    // markModelFull blocks only the named model on that account.
+    afterRestart.markModelFull("Ultra", "claude-fable-5-2");
+    expect((await afterRestart.room("claude-fable-5-2"))?.full).toEqual(
+      expect.arrayContaining([
+        { name: "Pro", window: "unavailable" },
+        { name: "Ultra", window: "model" },
+      ]),
+    );
+    expect((await afterRestart.room("claude-sonnet-4-6"))?.full).toBeUndefined();
   });
 });

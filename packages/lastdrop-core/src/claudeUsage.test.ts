@@ -13,6 +13,7 @@ import {
   type ResetGrant,
   cachedUsageFromConfig,
   claudeExtraUsage,
+  claudeExtraUsageEnabled,
   claudeReading,
   claudeWindows,
   isModelOnly,
@@ -341,5 +342,36 @@ describe("Claude mapping", () => {
     );
     expect(on?.amount).toBe("$12.40 of $50.00");
     expect(on?.inUse).toBe(true);
+
+    expect(claudeExtraUsageEnabled({ spend: { enabled: false } })).toBe(false);
+    expect(
+      claudeExtraUsageEnabled({
+        spend: {
+          enabled: true,
+          used: { amount_minor: 5000, currency: "USD", exponent: 2 },
+          limit: { amount_minor: 5000, currency: "USD", exponent: 2 },
+        },
+      }),
+    ).toBe(false);
+    expect(
+      claudeExtraUsageEnabled({
+        spend: { enabled: true, balance: { amount_minor: 0, currency: "USD", exponent: 2 } },
+      }),
+    ).toBe(false);
+    expect(
+      claudeReading({
+        spend: {
+          enabled: true,
+          used: { amount_minor: 100, currency: "USD", exponent: 2 },
+          limit: { amount_minor: 5000, currency: "USD", exponent: 2 },
+        },
+      }).extraUsage,
+    ).toBe(true);
+    expect(
+      claudeExtraUsageEnabled({
+        extra_usage: { is_enabled: true, monthly_limit: 5000, used_credits: 100 },
+      }),
+    ).toBe(true);
+    expect(claudeExtraUsageEnabled({})).toBeUndefined();
   });
 });

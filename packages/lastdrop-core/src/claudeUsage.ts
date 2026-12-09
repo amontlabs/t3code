@@ -114,18 +114,46 @@ const formatCurrency = (amount: number, currency: string) => {
   }
 };
 
+/** Whether the account has usable extra usage / spend credits enabled; undefined when omitted. */
+export function claudeExtraUsageEnabled(root: unknown): boolean | undefined {
+  const spend = dict(root, "spend");
+  if (spend && typeof spend["enabled"] === "boolean") {
+    if (!spend["enabled"]) return false;
+    const limit = dbl(spend["limit"], "amount_minor");
+    const used = dbl(spend["used"], "amount_minor");
+    if (limit !== undefined) return limit > 0 && (used === undefined || used < limit);
+    const balance = dbl(spend["balance"], "amount_minor");
+    if (balance !== undefined) return balance > 0;
+    return true;
+  }
+  const extra = dict(root, "extra_usage");
+  if (extra && typeof extra["is_enabled"] === "boolean") {
+    if (!extra["is_enabled"]) return false;
+    const limit = dbl(extra, "monthly_limit");
+    const used = dbl(extra, "used_credits");
+    if (limit !== undefined) return limit > 0 && (used === undefined || used < limit);
+    const utilization = dbl(extra, "utilization");
+    if (utilization !== undefined) return utilization < 100;
+    return true;
+  }
+  return undefined;
+}
+
 /** The windows and extra usage in a usage answer. */
 export function claudeReading(root: unknown): {
   readonly windows: UsageWindow[];
   readonly credits: ExtraCredits | undefined;
+  readonly extraUsage?: boolean | undefined;
 } {
   const windows = claudeWindows(root);
+  const extraUsage = claudeExtraUsageEnabled(root);
   return {
     windows,
     credits: claudeExtraUsage(
       root,
       windows.some((w) => (w.usedPercent ?? 0) >= 100),
     ),
+    ...(extraUsage === undefined ? {} : { extraUsage }),
   };
 }
 

@@ -858,4 +858,266 @@ describe("the query-runner wrapper (replays)", () => {
       }),
     ),
   );
+
+  it.effect(
+    "a runtime model-unavailable refusal marks only that model unavailable, ends the query, and moves to an account that has it",
+    () =>
+      withWorld((w) =>
+        Effect.gen(function* () {
+          // Pro here has a Max 5x label so proactive plan rules don't skip it, and resets sooner so it wins first.
+          w.statuses = {
+            Pro: {
+              session: 10,
+              weekly: 10,
+              at: w.now,
+              plan: "Max 5x",
+              resetsAt: { Weekly: w.now + 60 * MIN },
+            },
+            Ultra: {
+              session: 0,
+              weekly: 10,
+              models: { Fable: 10 },
+              at: w.now,
+              plan: "Ultra",
+              resetsAt: { Weekly: w.now + 24 * 60 * MIN, Fable: w.now + 24 * 60 * MIN },
+            },
+          };
+          const rejectedEvent = {
+            type: "rate_limit_event",
+            rate_limit_info: { status: "rejected" },
+            session_id: "s",
+            uuid: "rl",
+          } as unknown as SDKMessage;
+          const syntheticErr = {
+            type: "assistant",
+            isApiErrorMessage: true,
+            message: {
+              model: "<synthetic>",
+              content: [
+                {
+                  type: "text",
+                  text: "Fable 5.2 requires usage credits. Switch to another model to continue.",
+                },
+              ],
+            },
+            session_id: "s",
+            uuid: "ae",
+          } as unknown as SDKMessage;
+          const refused = result({
+            is_error: true,
+            api_error_status: 429,
+            result: "Fable 5.2 requires usage credits. Switch to another model to continue.",
+          });
+          const fake = fakeRunner((n) =>
+            n === 1
+              ? [[init(), rejectedEvent, syntheticErr, refused]]
+              : [[init(), answer(), result()]],
+          );
+          const moves: Array<Parameters<NonNullable<WrapOptions["onLimitMove"]>>[0]> = [];
+          const { runner } = wrap(w, fake, undefined, {
+            onLimitMove: (move) => void moves.push(move),
+          });
+          const fableOpen = (identity: Record<string, string | boolean>) =>
+            ({
+              ...openInput("thread-fable", identity),
+              options: {
+                ...openInput("thread-fable", identity).options,
+                model: "claude-fable-5-2",
+              },
+            }) as unknown as ClaudeAgentSdkQueryOpenInput;
+
+          const first = yield* drain(yield* runner.open(fableOpen({ sessionId: "F1" })));
+          assert.equal(
+            env(fake.opened[0]!)["CLAUDE_SECURESTORAGE_CONFIG_DIR"],
+            claudeFolder(w.t.paths, "Pro"),
+          );
+          assert.equal(fake.closed, 1);
+          assert.deepEqual(moves, [
+            { threadId: "thread-fable", from: "Pro", to: "Ultra", work: [] },
+          ]);
+          assert.isTrue(
+            first.some(
+              (m) =>
+                (m as { content?: string }).content?.includes(
+                  "Pro doesn't have Fable available. This thread continues on Claude account Ultra",
+                ) === true,
+            ),
+          );
+
+          // The resumed Fable thread moves off Pro onto Ultra even while warm.
+          w.t.write(
+            `${w.t.paths.sharedClaude}/projects/p/F1.jsonl`,
+            line({ type: "assistant", uuid: "f1", timestamp: iso(w.now - MIN) }),
+          );
+          const moved = yield* drain(yield* runner.open(fableOpen({ resume: "F1" })));
+          assert.equal(
+            env(fake.opened[1]!)["CLAUDE_SECURESTORAGE_CONFIG_DIR"],
+            claudeFolder(w.t.paths, "Ultra"),
+          );
+          assert.equal(opts(fake.opened[1]!)["forkSession"], true);
+          assert.isTrue(
+            moved.some(
+              (m) =>
+                (m as { content?: string }).content?.includes(
+                  "Pro doesn't have Fable available",
+                ) === true,
+            ),
+          );
+
+          // Meanwhile, Pro is NOT marked full and still takes non-Fable models.
+          yield* drain(yield* runner.open(openInput("thread-haiku", { sessionId: "H1" })));
+          assert.equal(
+            env(fake.opened[2]!)["CLAUDE_SECURESTORAGE_CONFIG_DIR"],
+            claudeFolder(w.t.paths, "Pro"),
+          );
+        }),
+      ),
+  );
+
+  it.effect("a live setModel switch tracks the active model when it is refused mid-session", () =>
+    withWorld((w) =>
+      Effect.gen(function* () {
+        w.statuses = {
+          Pro: {
+            session: 10,
+            weekly: 10,
+            at: w.now,
+            plan: "Max 5x",
+            resetsAt: { Weekly: w.now + 60 * MIN },
+          },
+          Ultra: {
+            session: 0,
+            weekly: 10,
+            at: w.now,
+            plan: "Ultra",
+            resetsAt: { Weekly: w.now + 24 * 60 * MIN },
+          },
+        };
+        const refused = result({
+          is_error: true,
+          api_error_status: 429,
+          result: "Fable 5.2 requires usage credits. Switch to another model to continue.",
+        });
+        const fake = fakeRunner((n) =>
+          n === 1 ? [[init(), answer(), result()], [refused]] : [[init(), answer(), result()]],
+        );
+        const moves: Array<Parameters<NonNullable<WrapOptions["onLimitMove"]>>[0]> = [];
+        const { runner } = wrap(w, fake, undefined, {
+          onLimitMove: (move) => void moves.push(move),
+        });
+        const sonnetInput = {
+          ...openInput("thread-switch", { sessionId: "SW1" }),
+          options: {
+            ...openInput("thread-switch", { sessionId: "SW1" }).options,
+            model: "claude-sonnet-4-6",
+          },
+        } as unknown as ClaudeAgentSdkQueryOpenInput;
+        const session = yield* runner.open(sonnetInput);
+        yield* session.setModel("claude-fable-5-2");
+        yield* session.offer({
+          type: "user",
+          message: { role: "user", content: "Switch to Fable" },
+          parent_tool_use_id: null,
+          session_id: "s",
+        } as unknown as SDKUserMessage);
+        yield* drain(session);
+        assert.deepEqual(moves, [
+          { threadId: "thread-switch", from: "Pro", to: "Ultra", work: [] },
+        ]);
+        // Sonnet is still available on Pro; only Fable was marked unavailable.
+        yield* drain(
+          yield* runner.open({
+            ...sonnetInput,
+            options: { ...sonnetInput.options, sessionId: "SW2" },
+          } as unknown as ClaudeAgentSdkQueryOpenInput),
+        );
+        assert.equal(
+          env(fake.opened[1]!)["CLAUDE_SECURESTORAGE_CONFIG_DIR"],
+          claudeFolder(w.t.paths, "Pro"),
+        );
+      }),
+    ),
+  );
+
+  it.effect(
+    "when no other account has the model, keeps the query open and surfaces the notice",
+    () =>
+      withWorld((w) =>
+        Effect.gen(function* () {
+          w.statuses = {
+            Pro: { session: 10, weekly: 10, at: w.now, plan: "Pro" },
+            Ultra: { session: 0, weekly: 10, at: w.now, plan: "Max 5x" },
+          };
+          const refused = result({
+            is_error: true,
+            api_error_status: 429,
+            result: "Fable 5.2 requires usage credits. Switch to another model to continue.",
+          });
+          const fake = fakeRunner(() => [[init(), refused]]);
+          const moves: Array<Parameters<NonNullable<WrapOptions["onLimitMove"]>>[0]> = [];
+          const { runner } = wrap(w, fake, undefined, {
+            onLimitMove: (move) => void moves.push(move),
+          });
+          const messages = yield* drain(
+            yield* runner.open({
+              ...openInput("thread-none", { sessionId: "N1" }),
+              options: {
+                ...openInput("thread-none", { sessionId: "N1" }).options,
+                model: "claude-fable-5-2",
+              },
+            } as unknown as ClaudeAgentSdkQueryOpenInput),
+          );
+          assert.equal(fake.closed, 0);
+          assert.isEmpty(moves);
+          assert.isTrue(
+            messages.some(
+              (m) =>
+                (m as { content?: string }).content?.includes(
+                  "no other account has it right now",
+                ) === true,
+            ),
+          );
+        }),
+      ),
+  );
+
+  it.effect("a model-only limit moves that model without marking the whole account full", () =>
+    withWorld((w) =>
+      Effect.gen(function* () {
+        w.statuses = {
+          Pro: { session: 10, weekly: 10, at: w.now, plan: "Max 5x" },
+          Ultra: { session: 0, weekly: 5, at: w.now, plan: "Ultra" },
+        };
+        const modelLimited = result({
+          is_error: true,
+          api_error_status: 429,
+          result: "You've hit your Fable limit · resets 5pm",
+        });
+        const fake = fakeRunner((n) =>
+          n === 1 ? [[init(), modelLimited]] : [[init(), answer(), result()]],
+        );
+        const moves: Array<Parameters<NonNullable<WrapOptions["onLimitMove"]>>[0]> = [];
+        const { runner } = wrap(w, fake, undefined, {
+          onLimitMove: (move) => void moves.push(move),
+        });
+        yield* drain(
+          yield* runner.open({
+            ...openInput("thread-mlim", { sessionId: "M1" }),
+            options: {
+              ...openInput("thread-mlim", { sessionId: "M1" }).options,
+              model: "claude-fable-5-2",
+            },
+          } as unknown as ClaudeAgentSdkQueryOpenInput),
+        );
+        assert.deepEqual(moves, [{ threadId: "thread-mlim", from: "Ultra", to: "Pro", work: [] }]);
+        assert.isFalse(w.router.isFull("Ultra"));
+        // Non-Fable threads still pick Ultra (roomiest).
+        yield* drain(yield* runner.open(openInput("thread-other", { sessionId: "O1" })));
+        assert.equal(
+          env(fake.opened[1]!)["CLAUDE_SECURESTORAGE_CONFIG_DIR"],
+          claudeFolder(w.t.paths, "Ultra"),
+        );
+      }),
+    ),
+  );
 });

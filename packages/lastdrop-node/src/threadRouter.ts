@@ -8,7 +8,10 @@ import {
   type Candidate,
   decideThread,
   hasRoom,
+  isModelUnavailable,
   type LedgerWrite,
+  modelKey,
+  modelNeedsCredits,
   moveNotice,
   pick,
   pickForThread,
@@ -16,6 +19,7 @@ import {
   pool,
   readingFromStatus,
   resetForModel,
+  statusWithModelUnavailable,
   TERMINAL_KEY,
   type ThreadDecision,
   type ThreadIdentity,
@@ -77,8 +81,8 @@ const NOTHING = async () => {};
 /** One account at a limit, as the reason a run can't start names it. */
 export interface FullAccount {
   readonly name: string;
-  /** The limit a reading shows it at; left out when only its own "limit reached" answer says so. */
-  readonly window?: "session" | "weekly" | "model" | undefined;
+  /** The limit a reading shows it at; "unavailable" when the account lacks the requested model. */
+  readonly window?: "session" | "weekly" | "model" | "unavailable" | undefined;
   /** When that limit resets, epoch ms. */
   readonly until?: number | undefined;
 }
@@ -96,6 +100,10 @@ export interface RouterOptions {
   readonly ledger: SessionLedger;
   /** The readings routing uses (the fork's `usage.json`). */
   readonly statuses: () => Promise<Record<string, AccountStatus>>;
+  /** Optional writer so runtime model-unavailability refusals persist in `usage.json`. */
+  readonly updateStatuses?: (
+    change: (statuses: Record<string, AccountStatus>) => void,
+  ) => Promise<void>;
   readonly now?: () => number;
   readonly newSessionId: () => string;
   readonly log?: (line: string) => void;
@@ -105,6 +113,8 @@ const sharedProjects = (p: LastdropPaths) => `${p.sharedClaude}/projects`;
 
 export class ThreadRouter {
   private readonly fullSince = new Map<string, number>();
+  private readonly modelFullSince = new Map<string, Map<string, number>>();
+  private readonly pendingUnavailable = new Map<string, Map<string, number>>();
   private readonly troubledUntil = new Map<string, number>();
   private readonly now: () => number;
   private readonly log: (line: string) => void;
@@ -120,6 +130,51 @@ export class ThreadRouter {
     this.fullSince.set(account, this.now());
   }
 
+  /** The account hit one model's limit: full for that model only until a newer reading or `FULL_FOR_MS`. */
+  markModelFull(account: string, model: string): void {
+    const key = modelKey(model);
+    if (key === undefined) return;
+    let byModel = this.modelFullSince.get(account);
+    if (byModel === undefined) {
+      byModel = new Map();
+      this.modelFullSince.set(account, byModel);
+    }
+    byModel.set(key, this.now());
+  }
+
+  /**
+   * The account refused `model` as unavailable on its plan: skip it for that model right away and persist
+   * to `usage.json` when wired so restarts keep avoiding it without affecting other models.
+   */
+  markModelUnavailable(account: string, model: string): void {
+    const key = modelKey(model);
+    if (key === undefined) return;
+    const at = this.now();
+    let byModel = this.pendingUnavailable.get(account);
+    if (byModel === undefined) {
+      byModel = new Map();
+      this.pendingUnavailable.set(account, byModel);
+    }
+    byModel.set(key, at);
+    if (this.options.updateStatuses !== undefined) {
+      void this.options
+        .updateStatuses((all) => {
+          const next = statusWithModelUnavailable(all[account], key, at);
+          if (next !== undefined) all[account] = next;
+        })
+        .then(
+          () => {
+            const current = this.pendingUnavailable.get(account);
+            if (current?.get(key) === at) {
+              current.delete(key);
+              if (current.size === 0) this.pendingUnavailable.delete(account);
+            }
+          },
+          () => {},
+        );
+    }
+  }
+
   /** The account's passing errors outlasted every retry: new work goes elsewhere for a while. */
   markTroubled(account: string): void {
     this.troubledUntil.set(account, this.now() + TROUBLED_FOR_MS);
@@ -128,6 +183,29 @@ export class ThreadRouter {
   isFull(account: string): boolean {
     const since = this.fullSince.get(account);
     return since !== undefined && this.now() - since < FULL_FOR_MS;
+  }
+
+  isModelFull(account: string, model: string | undefined, readAt?: number): boolean {
+    const key = modelKey(model);
+    if (key === undefined) return false;
+    const since = this.modelFullSince.get(account)?.get(key);
+    if (since === undefined || this.now() - since >= FULL_FOR_MS) return false;
+    return (readAt ?? -Infinity) <= since;
+  }
+
+  private isPendingUnavailable(
+    account: string,
+    model: string | undefined,
+    status: AccountStatus | undefined,
+    reading: ReturnType<typeof readingFromStatus>,
+  ): boolean {
+    const key = modelKey(model);
+    if (key === undefined) return false;
+    const since = this.pendingUnavailable.get(account)?.get(key);
+    if (since === undefined) return false;
+    if (usedForModel(reading, model) !== undefined) return false;
+    if (status !== undefined && status.at > since && status.extraUsage === true) return false;
+    return true;
   }
 
   /** The keeper's judgement of the account's sign-in (fine unless it said otherwise). */
@@ -159,18 +237,27 @@ export class ThreadRouter {
       );
       // Only signing in again would let it run anything: threads on it move.
       if (!reading.usable) continue;
+      const modelUnavailable =
+        isModelUnavailable(reading, status?.plan, model) ||
+        this.isPendingUnavailable(key, model, status, reading);
+      const needsCredits = !modelUnavailable && modelNeedsCredits(reading, status?.plan, model);
+      const modelUsed = this.isModelFull(key, model, status?.at)
+        ? 100
+        : usedForModel(reading, model);
       candidates.push({
         id: key,
         name: account.name ?? key,
         sessionUsed: reading.session,
         weeklyUsed: reading.weekly,
-        modelUsed: usedForModel(reading, model),
+        modelUsed,
         sessionResetsAt: reading.resetsAt?.["Session"],
         weeklyResetsAt: reading.resetsAt?.["Weekly"],
         modelResetsAt: resetForModel(reading, model),
         size: planSize(status?.plan),
         isOwn: own !== undefined && own === key,
         ...(account.priority ? { priority: true } : {}),
+        ...(modelUnavailable ? { modelUnavailable: true } : {}),
+        ...(needsCredits ? { modelNeedsCredits: true } : {}),
       });
     }
     return { candidates };
@@ -321,7 +408,12 @@ export class ThreadRouter {
     const label = (resume ?? decision.session).slice(0, 8) || input.threadId.slice(0, 8);
     const notice =
       decision.forcedBy !== undefined && decision.from !== undefined
-        ? moveNotice({ from: decision.from, to: decision.account, why: decision.forcedBy })
+        ? moveNotice({
+            from: decision.from,
+            to: decision.account,
+            why: decision.forcedBy,
+            model: input.model,
+          })
         : undefined;
     const env = await runEnvironment(paths, decision.account, input.env);
     return {
@@ -455,7 +547,7 @@ export class ThreadRouter {
     ]);
     if (candidates.length === 0) return null;
     const read = (c: Candidate) => c.sessionUsed !== undefined && c.weeklyUsed !== undefined;
-    const open = candidates.filter((c) => !read(c) || hasRoom(c));
+    const open = candidates.filter((c) => c.modelUnavailable !== true && (!read(c) || hasRoom(c)));
     if (open.length > 0) {
       const readAt = Math.max(
         ...open.map((c) => (read(c) ? (statuses[c.id]?.at ?? -Infinity) : -Infinity)),
@@ -463,6 +555,7 @@ export class ThreadRouter {
       return { full: undefined, roomReadAt: Number.isFinite(readAt) ? readAt : undefined };
     }
     const full = candidates.map((c): FullAccount => {
+      if (c.modelUnavailable === true) return { name: c.name, window: "unavailable" };
       const status = statuses[c.id];
       // The reading's own numbers: a "limit reached" answer fills both windows without saying which.
       const reading = readingFromStatus(status, now);
@@ -471,7 +564,8 @@ export class ThreadRouter {
           ? (["weekly", "Weekly"] as const)
           : (reading.session ?? 0) >= 100
             ? (["session", "Session"] as const)
-            : (usedForModel(reading, model) ?? 0) >= 100
+            : (usedForModel(reading, model) ?? 0) >= 100 ||
+                this.isModelFull(c.id, model, status?.at)
               ? (["model", modelRow(reading, model)] as const)
               : undefined;
       const until = row?.[1] === undefined ? undefined : status?.resetsAt?.[row[1]];
@@ -496,6 +590,23 @@ export class ThreadRouter {
     );
     const next = delegated ? pick(others) : pickForThread(others);
     return { notice: moveNotice({ from: account, to: next?.id, why: "limit" }), to: next?.id };
+  }
+
+  /** The notice when `account` refused `model` as unavailable on its plan, naming where it continues. */
+  async modelUnavailableNotice(
+    account: string,
+    model: string | undefined,
+    delegated: boolean,
+  ): Promise<{ readonly notice: string; readonly to: string | undefined }> {
+    const { candidates } = await this.candidates(model);
+    const others = candidates.filter(
+      (c) => c.id !== account && !this.isTroubled(c.id) && !this.isFull(c.id),
+    );
+    const next = delegated ? pick(others) : pickForThread(others);
+    return {
+      notice: moveNotice({ from: account, to: next?.id, why: "modelUnavailable", model }),
+      to: next?.id,
+    };
   }
 }
 

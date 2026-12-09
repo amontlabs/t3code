@@ -10,11 +10,15 @@ on the runner's inputs (`open`, `forkSession`, `subagentLaunchToolUseId`) and on
 On each `open(threadId, options)`:
 
 - The thread's lineage comes from T3's projection (`ProjectionStoreV2.getThread`, `isDelegatedAppThread`). Both
-  main threads (`pickForThread`) and delegated children (`pick`) exhaust any account below 100% (no threshold or
-  floor), preferring a user-selected priority account first while it has room, then the account whose weekly (or
-  model-scoped weekly) reset is closest, then closest 5-hour session reset. On a reset tie, main threads take
-  the most room in Pro-sized windows and delegated children take the smallest plan with room (the parent's
-  account counted as its own).
+  main threads (`pickForThread`) and delegated children (`pick`) skip accounts that don't have the requested
+  model available (Pro/Free without a model window or extra usage for Fable, or any account that refused the
+  model at runtime, persisted in `usage.json` until its plan, extra usage, model windows or sign-in change).
+  Those accounts remain normal candidates for every other model. Included-plan accounts win ahead of accounts
+  that would spend paid extra-usage credits for the model; otherwise both exhaust any account below 100% (no
+  threshold or floor), preferring a user-selected priority account first while it has room, then the account
+  whose weekly (or model-scoped weekly) reset is closest, then closest 5-hour session reset. On a reset tie,
+  main threads take the most room in Pro-sized windows and delegated children take the smallest plan with room
+  (the parent's account counted as its own).
 - The candidates are the fork's Claude accounts (`~/.t3/lastdrop/accounts.json`) that are signed in here and usable
   (no sign-in needed), with their readings from `usage.json` (see "Usage"). An account whose passing errors outlasted every retry
   ("troubled", 10 minutes) stays a candidate: a warm thread there stays (and shows the error); it is only never
@@ -68,11 +72,12 @@ The rules are headroom's (docs/claude-accounts.md, "T3 Code threads"):
 - A resumed thread stays on its account while its prompt cache is warm: an answer or a user line in the last 55
   minutes of its transcript tail.
 - It moves only when moving costs nothing: cold, or just compacted. Or when it can't stay: the account is full
-  (a reading at 100%, or a "limit reached" answer in the last 10 minutes), signed out or removed. Toward known
-  room only, unless it can't stay.
-- A rewind (`resumeSessionAt`) moves only when it can't stay (full, gone): T3 keeps the rewound head pinned
-  until a turn completes, so a rewind at a limit would otherwise never leave. The fork keeps message ids, so the
-  rewind's message is found in it under the same id.
+  (a reading at 100%, including the model's own weekly limit, or a "limit reached" answer in the last 10
+  minutes), doesn't have the requested model available, is signed out, or was removed. Toward known room only,
+  unless it can't stay.
+- A rewind (`resumeSessionAt`) moves only when it can't stay (full, model unavailable, gone): T3 keeps the
+  rewound head pinned until a turn completes, so a rewind at a limit would otherwise never leave. The fork keeps
+  message ids, so the rewind's message is found in it under the same id.
 - A move never carries a session id to another account: the query opens with `resume: <current>`,
   `forkSession: true` and a new `sessionId`. The ledger maps T3's id to the new one.
 - A move because the account ran out is never silent: the thread shows a notice (a `system`/`informational`
@@ -109,13 +114,16 @@ The wrapper watches the SDK stream; it never polls transcripts and never signals
 
 - With no other account to move to, a limit is only surfaced (a notice) and the query stays open, as plain T3
   does: background work keeps running.
-- A `result` that is a usage limit for the whole account (429, "limit reached", a rejected `rate_limit_event`;
-  not a single model's limit): the account is marked full, a notice names the account the thread continues on,
-  the result's first `errors` entry becomes that notice (T3 shows it as the turn's failure), and the query ends
-  (T3's own `close`). Once T3 marks the run failed, lastdrop releases its provider session and sends T3's
-  restart follow-up (its note over the subagents and shells the end cut, then its continue prompt); that
-  message's query opens on the new account as a fork. See docs/lastdrop/subagent-resume.md. Codex threads
-  reuse this reactor from the Codex client wrapper (docs/lastdrop/independence.md, item 5).
+- A `result` that is a usage limit for the whole account (429, "limit reached", a rejected `rate_limit_event`),
+  a single model's limit ("You've hit your Fable limit"), or a model unavailable on the account ("Fable 5.2
+  requires usage credits", "not available on your plan", including after a live `setModel` switch): the account
+  is marked full, model-full, or model-unavailable (the last persisted to `usage.json`), a notice names the
+  account the thread continues on, the result's first `errors` entry becomes that notice (T3 shows it as the
+  turn's failure), and the query ends (T3's own `close`). Once T3 marks the run failed, lastdrop releases its
+  provider session and sends T3's restart follow-up (its note over the subagents and shells the end cut, then
+  its continue prompt); that message's query opens on the new account as a fork. See
+  docs/lastdrop/subagent-resume.md. Codex threads reuse this reactor from the Codex client wrapper
+  (docs/lastdrop/independence.md, item 5).
 - Every fork the wrapper makes (a move, T3's own `forkSession`) copies `subagents/` from the conversation it
   forks and the older ones of its lineage, so SendMessage to a subagent from before still finds it.
 - A `result` at a passing error (`TransientError`: 5xx, 529, Cloudflare page, network, auth while the sign-in

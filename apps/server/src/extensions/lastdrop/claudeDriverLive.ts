@@ -79,14 +79,23 @@ function insulate(
   // T3 runs these as `claude -p` with the instance's environment, outside the query runner lastdrop wraps.
   const onAccount =
     <I, A, E>(run: (tg: ProviderTextGeneration) => (input: I) => Effect.Effect<A, E>) =>
-    (input: I): Effect.Effect<A, E> =>
-      Effect.promise(() => routing.router.oneOffEnvironment(undefined, processEnv)).pipe(
+    (input: I): Effect.Effect<A, E> => {
+      const model =
+        typeof input === "object" &&
+        input !== null &&
+        "modelSelection" in input &&
+        typeof (input as { modelSelection?: { model?: unknown } }).modelSelection?.model ===
+          "string"
+          ? (input as { modelSelection: { model: string } }).modelSelection.model
+          : undefined;
+      return Effect.promise(() => routing.router.oneOffEnvironment(model, processEnv)).pipe(
         Effect.flatMap((env) =>
           env === undefined
             ? run(textGeneration)(input)
             : Effect.flatMap(textGenerationOn(env), (tg) => run(tg)(input)),
         ),
       );
+    };
   return {
     ...instance,
     snapshot: {

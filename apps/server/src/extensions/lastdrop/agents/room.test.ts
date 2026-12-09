@@ -49,12 +49,15 @@ describe("the agents' room", () => {
       assert.deepEqual(marks.entries(), []);
 
       pool = {
-        full: [{ name: "main", window: "weekly", until: T0 + 60 * MIN }, { name: "claude-2" }],
+        full: [
+          { name: "main", window: "weekly", until: T0 + 60 * MIN },
+          { name: "claude-2", window: "unavailable" },
+        ],
         roomReadAt: undefined,
       };
       assert.equal(
         yield* room.out(CLAUDE),
-        "has no account with room (main: week used up until 2026-11-17 13:00 UTC; claude-2: at its limit)",
+        "has no account with room (main: week used up until 2026-11-17 13:00 UTC; claude-2: model not available)",
       );
       // While the pool already reports every account full, markOut leaves no separate hold behind:
       // as soon as a reset passes, the entry comes back without waiting for a fresh read.

@@ -2,7 +2,7 @@
 // (see PORTING.md).
 import { describe, expect, it } from "vite-plus/test";
 
-import { parseClaudeResult } from "./result.ts";
+import { parseClaudeResult, unavailableModelFromText } from "./result.ts";
 
 describe("Claude Code's result event", () => {
   it("native usage keeps the cache counts separate", () => {
@@ -74,5 +74,28 @@ describe("Claude Code's result event", () => {
     expect(parseClaudeResult({ is_error: true, result: "You've hit a snag" }).limitReached).toBe(
       false,
     );
+  });
+
+  it("detects model unavailability across errors array and extracts the model family", () => {
+    const fromErrors = parseClaudeResult({
+      is_error: true,
+      result: "",
+      errors: ["There's an issue with the selected model (claude-fable-5-2)."],
+      api_error_status: 400,
+    });
+    expect(fromErrors.modelUnavailable).toBe(true);
+    expect(fromErrors.limitReached).toBe(false);
+    expect(
+      parseClaudeResult({
+        is_error: true,
+        result: "Fable 5.2 requires extra usage to continue.",
+        api_error_status: 429,
+      }).modelUnavailable,
+    ).toBe(true);
+    expect(unavailableModelFromText("Fable 5.2 requires usage credits.")).toBe("fable");
+    expect(
+      unavailableModelFromText("There's an issue with the selected model (claude-fable-5-2)."),
+    ).toBe("fable");
+    expect(unavailableModelFromText("This model is not available on your plan.")).toBeUndefined();
   });
 });

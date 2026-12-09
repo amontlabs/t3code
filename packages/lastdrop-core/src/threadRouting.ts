@@ -5,6 +5,7 @@
  */
 import { type Candidate, pickForThread } from "./accounts.ts";
 import { TERMINAL_KEY } from "./accountsConfig.ts";
+import { modelKey } from "./usage.ts";
 
 /** The SDK options that name the conversation (`ClaudeAgentSdkQueryOptions`' identity). */
 export interface ThreadIdentity {
@@ -82,7 +83,7 @@ export interface ThreadDecision {
   /** It left an account that was full, removed or signed out: the user is told, never silently. */
   readonly forced: boolean;
   /** Why it had to leave, for a forced move: the notice says exactly this. */
-  readonly forcedBy?: "full" | "gone" | undefined;
+  readonly forcedBy?: "full" | "gone" | "modelUnavailable" | undefined;
   /** The account it left, for a move. */
   readonly from?: string | undefined;
 }
@@ -109,7 +110,12 @@ export interface DecideInput {
 
 /** At a limit by a reading (100% of a window) or by a recent "limit reached" answer. */
 export function isKnownFull(c: Candidate, isFull: (account: string) => boolean): boolean {
-  return (c.sessionUsed ?? 0) >= 100 || (c.weeklyUsed ?? 0) >= 100 || isFull(c.id);
+  return (
+    (c.sessionUsed ?? 0) >= 100 ||
+    (c.weeklyUsed ?? 0) >= 100 ||
+    (c.modelUsed ?? 0) >= 100 ||
+    isFull(c.id)
+  );
 }
 
 /** The account a thread opens on, and the identity and ledger writes that follow. Reads nothing. */
@@ -121,10 +127,15 @@ export function decideThread(open: ThreadIdentity, input: DecideInput): ThreadDe
   // Troubled accounts are never where work goes, unless nothing else is left.
   const choose = (list: ReadonlyArray<Candidate>) =>
     pickFrom(list.filter((c) => !troubled(c.id))) ?? pickFrom(list);
-  // Nothing to continue: a new thread. It starts on the roomiest account; Claude Code's own login is the
-  // floor when no account can be trusted with it.
+  // Nothing to continue: a new thread. It starts on the best account; when every account is full or lacks the
+  // model, keep it on a signed-in fork account (preferring one that has the model) rather than Claude Code's
+  // own login, which may not be signed in.
   if (open.resume === undefined) {
-    const account = choose(candidates)?.id ?? TERMINAL_KEY;
+    const account =
+      choose(candidates)?.id ??
+      candidates.find((c) => c.modelUnavailable !== true)?.id ??
+      candidates[0]?.id ??
+      TERMINAL_KEY;
     const session = open.sessionId ?? "";
     return {
       identity: open,
@@ -173,20 +184,27 @@ export function decideThread(open: ThreadIdentity, input: DecideInput): ThreadDe
   // leaves it even when warm. Only a KNOWN limit counts as full; an unreadable account stays while warm.
   const gone = candidate === undefined;
   const full = candidate !== undefined && isKnownFull(candidate, isFull);
+  const unavailable = candidate !== undefined && candidate.modelUnavailable === true;
+  const mustLeave = gone || full || unavailable;
   // A rewind (`resumeSessionAt`) moves only when it can't stay: T3 keeps the rewound head pinned until a turn
   // completes, so a rewind at a limit would otherwise never leave. Claude Code's fork keeps message ids, so
   // the rewind's message is found in the fork under the same id.
-  if (open.resumeSessionAt !== undefined && !gone && !full) return stay("resume-session-at");
-  if (!free && !gone && !full)
-    return stay(troubled(onCurrent) ? "warm (its API is failing)" : "warm");
+  if (open.resumeSessionAt !== undefined && !mustLeave) return stay("resume-session-at");
+  if (!free && !mustLeave) return stay(troubled(onCurrent) ? "warm (its API is failing)" : "warm");
   // Moving costs a full re-read: only toward known room, unless it can't stay where it is.
-  const picked = choose(candidates.filter((c) => !(full && c.id === onCurrent)));
+  const picked = choose(candidates.filter((c) => !((full || unavailable) && c.id === onCurrent)));
   const known =
     picked !== undefined && picked.sessionUsed !== undefined && picked.weeklyUsed !== undefined;
   const destination =
-    (known || gone || full ? picked?.id : undefined) ?? (gone ? TERMINAL_KEY : onCurrent);
+    (known || mustLeave ? picked?.id : undefined) ?? (gone ? TERMINAL_KEY : onCurrent);
   if (destination === onCurrent) {
-    return stay(full ? "full, no other account has room" : "already the best account");
+    return stay(
+      unavailable
+        ? "model unavailable, no other account can take it"
+        : full
+          ? "full, no other account has room"
+          : "already the best account",
+    );
   }
   // Fork it onto the other account as a new session: each account only ever sees its own ids. T3 never
   // learns the new id; the ledger maps the thread to it.
@@ -198,16 +216,24 @@ export function decideThread(open: ThreadIdentity, input: DecideInput): ThreadDe
     action: "move",
     reason: gone
       ? `${onCurrent} is gone (removed or signed out)`
-      : full
-        ? `${onCurrent} full`
-        : `cold, ${destination} is preferred`,
+      : unavailable
+        ? `${onCurrent} doesn't have this model`
+        : full
+          ? `${onCurrent} full`
+          : `cold, ${destination} is preferred`,
     writes: [
       { type: "record", session: moved, account: destination, forkedAt: now, from: current },
       { type: "current", session: moved, thread: resume },
     ],
     session: moved,
-    forced: gone || full,
-    ...(gone ? { forcedBy: "gone" as const } : full ? { forcedBy: "full" as const } : {}),
+    forced: mustLeave,
+    ...(gone
+      ? { forcedBy: "gone" as const }
+      : unavailable
+        ? { forcedBy: "modelUnavailable" as const }
+        : full
+          ? { forcedBy: "full" as const }
+          : {}),
     from: onCurrent,
   };
 }
@@ -465,25 +491,36 @@ export const RETRY_PROMPT =
 export function moveNotice(input: {
   readonly from: string;
   readonly to: string | undefined;
-  readonly why: "full" | "gone" | "limit";
+  readonly why: "full" | "gone" | "limit" | "modelUnavailable";
+  readonly model?: string | undefined;
 }): string {
   const where = input.to === undefined ? undefined : accountLabel(input.to);
   // Claude Code's own login is only left once a fork account is signed in: it isn't gone, the fork stopped using it.
-  if (input.from === TERMINAL_KEY && input.why !== "limit") {
+  if (input.from === TERMINAL_KEY && input.why !== "limit" && input.why !== "modelUnavailable") {
     return `lastdrop: this thread ran on Claude Code's own login and continues on ${where ?? "another account"}. The conversation carries over.`;
   }
   const from = accountLabel(input.from);
+  const model = modelLabel(input.model);
   switch (input.why) {
     case "limit":
       return where === undefined
         ? `lastdrop: ${from} reached its usage limit, and no other account has room right now. Send the message again once a limit resets.`
         : `lastdrop: ${from} reached its usage limit. This thread continues on ${where}; the conversation carries over.`;
+    case "modelUnavailable":
+      return where === undefined
+        ? `lastdrop: ${from} doesn't have ${model} available, and no other account has it right now.`
+        : `lastdrop: ${from} doesn't have ${model} available. This thread continues on ${where}; the conversation carries over.`;
     case "full":
       return `lastdrop: ${from} is at its usage limit, so this thread continues on ${where ?? "another account"}. The conversation carries over; its prompt cache is read again once.`;
     case "gone":
       return `lastdrop: ${from} is no longer signed in, so this thread continues on ${where ?? "another account"}. The conversation carries over.`;
   }
 }
+
+const modelLabel = (model: string | undefined): string => {
+  const key = modelKey(model);
+  return key === undefined ? "this model" : key.charAt(0).toUpperCase() + key.slice(1);
+};
 
 const accountLabel = (key: string) =>
   key === TERMINAL_KEY ? "Claude Code's own login" : `Claude account ${key}`;

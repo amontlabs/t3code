@@ -80,6 +80,8 @@ export interface UsageSnapshot {
   readonly plan: string | undefined;
   readonly windows: ReadonlyArray<UsageWindow>;
   readonly credits?: ExtraCredits | undefined;
+  /** Whether usable extra usage / spend credits are enabled, when reported. */
+  readonly extraUsage?: boolean | undefined;
   /** The account's own resets (not a model row's). */
   readonly resets?: LimitResets | undefined;
   /** The banked reset Anthropic redeems next (any row's). */
@@ -195,8 +197,14 @@ export class ClaudeUsage {
     if (!options.fresh) {
       const cached = await this.cachedUsage(key);
       if (cached) {
-        const { windows, credits } = claudeReading(cached.root);
-        const base = { windows, credits, source: "cache" as const, at: cached.fetchedAt };
+        const { windows, credits, extraUsage } = claudeReading(cached.root);
+        const base = {
+          windows,
+          credits,
+          ...(extraUsage === undefined ? {} : { extraUsage }),
+          source: "cache" as const,
+          at: cached.fetchedAt,
+        };
         if (options.lean) return { ...base, plan: undefined };
         const raw = await storedCredentials(this.options.paths, folder);
         const creds = raw === undefined ? undefined : parseCredentials(raw);
