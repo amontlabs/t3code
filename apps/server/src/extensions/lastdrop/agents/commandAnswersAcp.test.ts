@@ -285,7 +285,7 @@ const transcript = {
       { title: "run_command", kind: "execute", rawInput: { CommandLine: "ls", Cwd: 5 } },
       "deny",
     ),
-    // The request names another command than the call: refused.
+    // The request's title names another command: T3 shows the command it runs, which is decided.
     ...toolCall(
       "call-7",
       {
@@ -293,7 +293,7 @@ const transcript = {
         kind: "execute",
         rawInput: { CommandLine: "ls -la", Cwd: "<workspace>" },
       },
-      "deny",
+      "allow",
       { title: "Run `rm -rf x`" },
     ),
     {
@@ -324,7 +324,7 @@ const unreachable = (): never => {
 const layer = Layer.mergeAll(
   NodeServices.layer,
   NodeCrypto.layer,
-  IdAllocator.layer,
+  IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom)),
   McpProviderSessions.layer,
   TestProviderHost.layer().pipe(
     Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
@@ -435,12 +435,13 @@ describe("lastdrop on T3's real Antigravity adapter", () => {
         "Allowed as read-only (ls): ls",
         "Declined: grep -n '`js`' notes.md (needs approval: lastdrop no longer judges Antigravity commands)",
         // Not agy's run_command (its title is changed): a command-running tool lastdrop can't read.
-        "Declined: ls (lastdrop could not read which command this request is for)",
+        // T3 shows the request as the command it runs, not the title's `ls`.
+        "Declined: rm -rf ~/Documents (lastdrop could not read which command this request is for)",
       ]);
       assert.include(shown[5]!, "could not read which command");
       assert.include(shown[6]!, "ssh_exec");
       assert.include(shown[7]!, "could not read which command");
-      assert.include(shown[8]!, "names another command");
+      assert.equal(shown[8], "Allowed as read-only (ls): ls -la");
       assert.equal(shown.length, 9);
     }).pipe(Effect.provide(layer), Effect.scoped),
   );

@@ -3,6 +3,7 @@
  * instance (model "build"), whose router forwards to T3's real Claude adapter (replayed SDK). Each fixture's own output checks run unchanged, then identity checks: every
  * persisted record names `lastdrop`, and the Claude adapter saw only `claudeAgent` and its model.
  */
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, describe, it } from "@effect/vitest";
 import {
   ProviderInstanceId,
@@ -29,11 +30,15 @@ import {
   type ProviderOrchestratorReplayVariant,
 } from "../../../orchestration-v2/testkit/fixtures/shared.ts";
 import { readReplayFixtureTranscript } from "../../../orchestration-v2/testkit/ProviderReplayFixtures.ts";
-import { runOrchestratorV2ProviderReplayScenario } from "../../../orchestration-v2/testkit/ProviderReplayHarness.ts";
+import {
+  enabledInstanceSettings,
+  runOrchestratorV2ProviderReplayScenario,
+} from "../../../orchestration-v2/testkit/ProviderReplayHarness.ts";
 import { materializeReplayTranscriptRuntimeInstructions } from "../../../orchestration-v2/testkit/ReplayRuntimeInstructions.ts";
 import { fallbackThreads, type AgentDefinition, type AgentStep } from "./catalog.ts";
 import { makeFallbackSignals, makeRoom, type Room } from "./room.ts";
 import { makeRouterAdapter } from "./router.ts";
+import { LASTDROP_AGENTS_DRIVER } from "./settings.ts";
 import type { NativeEntry } from "./shared.ts";
 import { makeStoredMap } from "./store.ts";
 
@@ -231,7 +236,10 @@ const runThroughLastdrop = Effect.fn("runThroughLastdrop")(function* (
     fixtureInput,
     driver: variant.driver,
     modelSelection: { instanceId: LASTDROP, model: agentName },
-  }).pipe(Effect.provide(IdAllocator.layer), provideDeterministicTestRuntime);
+  }).pipe(
+    Effect.provide(IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom))),
+    provideDeterministicTestRuntime,
+  );
   innerCalls.length = 0;
   roomAsked.length = 0;
   const result = yield* runOrchestratorV2ProviderReplayScenario(
@@ -244,7 +252,13 @@ const runThroughLastdrop = Effect.fn("runThroughLastdrop")(function* (
       runtimePolicyOverride: { ...variant.runtimePolicyOverride, cwd: workspace },
     },
     lastdropHarness,
-    variant.runContinuationWorker === true ? { runContinuationWorker: true } : {},
+    // Continuations dispatch only on enabled instances, and the thread is on lastdrop's.
+    {
+      settings: enabledInstanceSettings({
+        driver: LASTDROP_AGENTS_DRIVER,
+        modelSelection: { instanceId: LASTDROP },
+      }),
+    },
   ).pipe(provideDeterministicTestRuntime);
   return { result, transcript };
 });
